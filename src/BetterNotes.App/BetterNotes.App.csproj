@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows10.0.19041.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>BetterNotes.App</RootNamespace>
+    <AssemblyName>BetterNotes</AssemblyName>
+    <Version>1.0.0</Version>
+    <ApplicationIcon>Assets\BetterNotes.ico</ApplicationIcon>
+    <StartupObject>BetterNotes.App.Program</StartupObject>
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\BetterNotes.ico" />
+    <Resource Include="Assets\SplashScreen.png" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BetterNotes.Core\BetterNotes.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="PDFtoImage" Version="5.0.0" />
+    <PackageReference Include="SkiaSharp.Views.WPF" Version="3.116.1" />
+  </ItemGroup>
+
+</Project>

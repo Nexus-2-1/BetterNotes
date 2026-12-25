@@ -1,0 +1,503 @@
+<Window x:Class="BetterNotes.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        Title="BetterNotes"
+        Icon="pack://application:,,,/Assets/BetterNotes.ico"
+        Width="1440"
+        Height="880"
+        MinWidth="960"
+        MinHeight="580"
+        Background="{DynamicResource BgDarkest}"
+        WindowStartupLocation="CenterScreen"
+        PreviewKeyDown="Window_PreviewKeyDown"
+        Closing="Window_Closing">
+
+    <shell:WindowChrome.WindowChrome>
+        <shell:WindowChrome CaptionHeight="34"
+                            ResizeBorderThickness="6"
+                            GlassFrameThickness="0"
+                            CornerRadius="0"/>
+    </shell:WindowChrome.WindowChrome>
+
+    <Border x:Name="RootWindowBorder" BorderBrush="{DynamicResource BorderDark}" BorderThickness="1">
+        <Grid Background="{DynamicResource BgDarkest}">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="34"/>   <!-- Title bar + Search -->
+                <RowDefinition Height="28"/>   <!-- Menu tabs -->
+                <RowDefinition Height="44"/>   <!-- Ribbon toolbar -->
+                <RowDefinition Height="Auto"/> <!-- Optional Top Sections Tab Bar -->
+                <RowDefinition Height="*"/>    <!-- Sidebars + Page canvas / Settings -->
+            </Grid.RowDefinitions>
+
+            <!-- ROW 0: TITLE BAR WITH CENTER SEARCH -->
+            <Grid Grid.Row="0" Background="{DynamicResource BgDarkest}">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- App Icon + Quick Undo/Redo + Title -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                    <Border Width="20" Height="20" CornerRadius="4" Background="{DynamicResource OneNotePurpleBorder}" Margin="0,0,8,0">
+                        <TextBlock Text="N" Foreground="White" FontWeight="Bold" FontSize="12"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <Button x:Name="BtnQuickUndo" Content="↶" ToolTip="Undo (Ctrl+Z)"
+                            Style="{StaticResource RibbonToolButtonStyle}" Padding="5,2" FontSize="14"
+                            shell:WindowChrome.IsHitTestVisibleInChrome="True" Click="BtnUndo_Click" IsEnabled="False"/>
+                    <Button x:Name="BtnQuickRedo" Content="↷" ToolTip="Redo (Ctrl+Y)"
+                            Style="{StaticResource RibbonToolButtonStyle}" Padding="5,2" FontSize="14"
+                            shell:WindowChrome.IsHitTestVisibleInChrome="True" Click="BtnRedo_Click" IsEnabled="False"/>
+                    <TextBlock x:Name="TxtWindowTitle" Text="BetterNotes" Foreground="{DynamicResource TextPrimaryDark}"
+                               FontSize="12" VerticalAlignment="Center" Margin="10,0,0,0"/>
+                </StackPanel>
+
+                <!-- Center Search Box (Pages + PDF Text Search) -->
+                <Border Grid.Column="1" MaxWidth="520" Height="24" CornerRadius="4"
+                        Background="{DynamicResource BgInputDark}" BorderBrush="{DynamicResource BorderDark}" BorderThickness="1"
+                        HorizontalAlignment="Stretch" VerticalAlignment="Center" Margin="24,0"
+                        shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                    <DockPanel Margin="8,0,4,0">
+                        <TextBlock DockPanel.Dock="Left" Text="🔍" Foreground="{DynamicResource TextMutedDark}" FontSize="11"
+                                   VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <StackPanel x:Name="PdfSearchNavPanel" DockPanel.Dock="Right" Orientation="Horizontal"
+                                    VerticalAlignment="Center" Visibility="Collapsed" Margin="4,0,0,0">
+                            <TextBlock x:Name="TxtPdfSearchCount" Text="" Foreground="{DynamicResource OneNotePurple}"
+                                       FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                            <Button x:Name="BtnPdfSearchPrev" Content="▲" ToolTip="Previous match (Shift+Enter)"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Padding="4,0" Margin="0" FontSize="9" Height="18"
+                                    Click="BtnPdfSearchPrev_Click"/>
+                            <Button x:Name="BtnPdfSearchNext" Content="▼" ToolTip="Next match (Enter)"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Padding="4,0" Margin="1,0,0,0" FontSize="9" Height="18"
+                                    Click="BtnPdfSearchNext_Click"/>
+                            <Button x:Name="BtnSearchClear" Content="✕" ToolTip="Clear search (Esc)"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Padding="4,0" Margin="2,0,0,0" FontSize="10" Height="18"
+                                    Click="BtnSearchClear_Click"/>
+                        </StackPanel>
+                        <Grid>
+                            <TextBox x:Name="TxtSearchPages" Background="Transparent" Foreground="{DynamicResource TextPrimaryDark}"
+                                     CaretBrush="{DynamicResource TextPrimaryDark}" BorderThickness="0" FontSize="12"
+                                     VerticalContentAlignment="Center"
+                                     TextChanged="TxtSearchPages_TextChanged"
+                                     PreviewKeyDown="TxtSearchPages_PreviewKeyDown"/>
+                            <TextBlock x:Name="TxtSearchPlaceholder" Text="Search pages, PDFs, text &amp; handwriting..." Foreground="{DynamicResource TextMutedDark}"
+                                       FontSize="12" VerticalAlignment="Center" IsHitTestVisible="False" Margin="2,0,0,0"/>
+                        </Grid>
+                    </DockPanel>
+                </Border>
+
+                <!-- Save indicator + Window Caption Buttons -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock x:Name="TxtSaveStatus" Text="Saved" Foreground="{DynamicResource TextMutedDark}" FontSize="11"
+                               VerticalAlignment="Center" Margin="0,0,10,0"/>
+                    <Button Content="—" Style="{StaticResource CaptionButtonStyle}" Click="BtnMinimize_Click"/>
+                    <Button x:Name="BtnMaximize" Content="☐" Style="{StaticResource CaptionButtonStyle}" Click="BtnMaximize_Click"/>
+                    <Button Content="✕" Style="{StaticResource CloseCaptionButtonStyle}" Click="BtnClose_Click"/>
+                </StackPanel>
+            </Grid>
+
+            <!-- ROW 1: MENU TABS (Home / Insert / Draw / View + contextual Text tab) -->
+            <Border Grid.Row="1" Background="{DynamicResource BgDarkest}" Padding="10,0">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom">
+                    <Button x:Name="TabHome" Content="Home" Style="{StaticResource MenuTabButtonStyle}" Tag="Home" Click="MenuTab_Click"/>
+                    <Button x:Name="TabInsert" Content="Insert" Style="{StaticResource MenuTabButtonStyle}" Tag="Insert" Click="MenuTab_Click"/>
+                    <Button x:Name="TabDraw" Content="Draw" Style="{StaticResource ActiveMenuTabButtonStyle}" Tag="Draw" Click="MenuTab_Click"/>
+                    <Button x:Name="TabView" Content="View" Style="{StaticResource MenuTabButtonStyle}" Tag="View" Click="MenuTab_Click"/>
+                    <Button x:Name="TabText" Content="Text" Style="{StaticResource MenuTabButtonStyle}" Tag="Text" Click="MenuTab_Click" Visibility="Collapsed"/>
+                </StackPanel>
+            </Border>
+
+            <!-- ROW 2: RIBBON TOOLBAR -->
+            <Border Grid.Row="2" Background="{DynamicResource BgRibbon}" BorderBrush="{DynamicResource BorderDark}" BorderThickness="0,1,0,1" Padding="10,0">
+                <Grid>
+                    <!-- DRAW RIBBON (Default Active) -->
+                    <DockPanel x:Name="RibbonDraw" LastChildFill="False" VerticalAlignment="Center">
+                        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                            <!-- Select (Rectangle / Lasso dropdown), Pan, PDF Text, Text Note -->
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button x:Name="BtnToolSelect" Content="Select" ToolTip="Select &amp; Move (4) — Click ⌄ to switch Rectangle / Lasso"
+                                        Style="{StaticResource RibbonToolButtonStyle}" Margin="0" Click="BtnToolSelect_Click" MouseRightButtonUp="BtnToolSelect_RightClick"/>
+                                <Button x:Name="BtnSelectModeDropdown" Content="⌄" ToolTip="Selection Mode (Rectangle / Lasso)"
+                                        Style="{StaticResource RibbonToolButtonStyle}" Padding="3,5" Margin="0,0,2,0" FontSize="11"
+                                        Click="BtnSelectModeDropdown_Click"/>
+                            </StackPanel>
+                            <Button x:Name="BtnToolPan" Content="✋ Pan" ToolTip="Pan Canvas (5)"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Tag="Pan" Click="BtnTool_Click"/>
+                            <Button x:Name="BtnToolSelectText" Content="I Select PDF Text" ToolTip="Select &amp; Copy PDF Text (7)"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Tag="SelectText" Click="BtnTool_Click"/>
+                            <Button x:Name="BtnToolText" Content="T Text" ToolTip="Text Note (6) — Or double-click canvas"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Tag="Text" Click="BtnTool_Click"/>
+
+                            <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="7,0"/>
+
+                            <!-- Dynamic Pen / Marker / Eraser Gallery -->
+                            <StackPanel x:Name="PenGalleryPanel" Orientation="Horizontal" VerticalAlignment="Center"/>
+
+                            <!-- + Add Tool Button right beside the pens -->
+                            <Button x:Name="BtnAddTool" ToolTip="Add Pen, Marker, or Eraser"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Padding="6,4" Margin="3,0,0,0"
+                                    Click="BtnAddTool_Click">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="+" Foreground="#22C55E" FontSize="17" FontWeight="SemiBold" Margin="0,-2,2,0"/>
+                                    <TextBlock Text="⌄" Foreground="{DynamicResource TextMutedDark}" FontSize="11" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+
+                            <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="7,0"/>
+
+                            <!-- Line Style, Shapes, Laser, Ruler, Snapshot & Page Background -->
+                            <Button x:Name="BtnLineStyle" ToolTip="Line Style (Solid, Dots, Dashes)"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Padding="7,4" Click="BtnLineStyle_Click"/>
+                            <Button x:Name="BtnShapes" ToolTip="Shapes (Lines, Basic Shapes, Graphs)"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Padding="7,4" Margin="2,0,0,0" Click="BtnShapes_Click"/>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button x:Name="BtnToolLaser" ToolTip="Laser Pointer — Click ⌄ to change colour or hold-trail mode"
+                                        Style="{StaticResource RibbonToolButtonStyle}" Padding="6,4" Margin="2,0,0,0" Tag="LaserPointer"
+                                        Click="BtnTool_Click" MouseRightButtonUp="BtnLaserDropdown_RightClick"/>
+                                <Button x:Name="BtnLaserDropdown" Content="⌄" ToolTip="Laser Pointer Colour &amp; Trail Options"
+                                        Style="{StaticResource RibbonToolButtonStyle}" Padding="3,5" Margin="0,0,2,0" FontSize="11"
+                                        Click="BtnLaserDropdown_Click"/>
+                            </StackPanel>
+                            <Button x:Name="BtnToggleRuler" ToolTip="Toggle Ruler (double-click angle to set exact degrees)"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Padding="6,4" Margin="2,0,0,0" Click="BtnToggleRuler_Click"/>
+                            <Button x:Name="BtnToolSnapshot" ToolTip="Snapshot — Drag area to copy as image to clipboard"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Padding="6,4" Margin="2,0,0,0" Tag="Snapshot" Click="BtnTool_Click"/>
+
+                            <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="6,0"/>
+
+                            <Button x:Name="BtnFormatBackground" ToolTip="Page Background (Rule Lines, Grid, Dots)"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Margin="0" Click="BtnFormatBackground_Click"/>
+                        </StackPanel>
+
+                        <!-- Right side of Draw Ribbon: PDF Actions -->
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="BtnFocusPdf" Content="Focus PDF" ToolTip="Jump to PDF top with note space on the right"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Visibility="Collapsed" Margin="0,0,6,0" Click="BtnFocusPdf_Click"/>
+                            <Button x:Name="BtnInsertPdfQuick" Content="+ Insert PDF" ToolTip="Insert a PDF printout onto the page"
+                                    Style="{StaticResource OneNotePurpleOutlineButtonStyle}" Click="BtnInsertPdf_Click"/>
+                        </StackPanel>
+                    </DockPanel>
+
+                    <!-- INSERT RIBBON -->
+                    <StackPanel x:Name="RibbonInsert" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
+                        <Button Content="📄 Insert PDF" Style="{StaticResource OneNotePurpleOutlineButtonStyle}"
+                                Padding="11,5" Click="BtnInsertPdf_Click"/>
+                        <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
+                        <Button Content="T Text Note" Style="{StaticResource RibbonToolButtonStyle}" Tag="Text" Click="BtnTool_Click"/>
+                        <Button Content="🖼 Image..." ToolTip="Insert image from file (or press Ctrl+V)" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertImage_Click"/>
+                        <Button Content="∑ Equation" ToolTip="Insert math equation box" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertEquation_Click"/>
+                        <Button Content="🔗 Link..." ToolTip="Insert website or internal page link" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertLink_Click"/>
+                        <Button x:Name="BtnInsertEmoji" Content="😊 Emoji" ToolTip="Insert emoji" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertEmoji_Click"/>
+                        <Button x:Name="BtnInsertSnapshot" Content="📷 Snapshot" ToolTip="Copy canvas area as image to clipboard" Style="{StaticResource RibbonToolButtonStyle}" Tag="Snapshot" Click="BtnTool_Click"/>
+                        <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
+                        <Button Content="☑ To-Do List" ToolTip="Insert an interactive checklist on the page" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertTodoList_Click"/>
+                        <Button Content="⏱ Stopwatch" ToolTip="Insert a movable, scalable, pinnable stopwatch" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertStopwatch_Click"/>
+                        <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
+                        <Button Content="+ Page" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnAddPage_Click"/>
+                        <Button Content="+ Section" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnAddSection_Click"/>
+                        <Button Content="+ Notebook" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnAddNotebook_Click"/>
+                    </StackPanel>
+
+                    <!-- HOME RIBBON -->
+                    <StackPanel x:Name="RibbonHome" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
+                        <!-- Clipboard & Format Painter cluster (matching reference screenshot) -->
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="BtnHomePaste" ToolTip="Paste (Ctrl+V)" Style="{StaticResource RibbonToolButtonStyle}" Padding="6,4" Margin="0" Click="BtnHomePaste_Click"/>
+                            <Button x:Name="BtnHomePasteDrop" Content="⌄" ToolTip="Paste Options" Style="{StaticResource RibbonToolButtonStyle}" Padding="3,4" Margin="0,0,3,0" FontSize="11" Click="BtnHomePasteDrop_Click"/>
+                            <Button x:Name="BtnHomeCut" ToolTip="Cut (Ctrl+X)" Style="{StaticResource RibbonToolButtonStyle}" Padding="7,4" Click="BtnHomeCut_Click"/>
+                            <Button x:Name="BtnHomeCopy" ToolTip="Copy (Ctrl+C)" Style="{StaticResource RibbonToolButtonStyle}" Padding="7,4" Click="BtnHomeCopy_Click"/>
+                            <Button x:Name="BtnHomeFormatPainter" ToolTip="Format Painter (click to apply once, double-click to lock until clicked again)" Style="{StaticResource RibbonToolButtonStyle}" Padding="7,4" Click="BtnFormatPainter_Click"/>
+                        </StackPanel>
+                        <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
+                        <Button Content="↶ Undo" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnUndo_Click"/>
+                        <Button Content="↷ Redo" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnRedo_Click"/>
+                        <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
+                        <Button Content="T Type Text" Style="{StaticResource RibbonToolButtonStyle}" Tag="Text" Click="BtnTool_Click"/>
+                        <Button Content="✎ Pen" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnSwitchToDraw_Click"/>
+                        <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
+                        <Button Content="+ Add Page" Style="{StaticResource OneNotePurpleOutlineButtonStyle}" Click="BtnAddPage_Click"/>
+                        <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
+                        <Button Content="Import..." ToolTip="Import a BetterNotes (.notes) or OneNote (.one, .onepkg) file"
+                                Style="{StaticResource RibbonToolButtonStyle}" Click="BtnImport_Click"/>
+                        <Button Content="Export..." ToolTip="Export a page, section, or notebook as PDF, .notes, or OneNote (.one)"
+                                Style="{StaticResource RibbonToolButtonStyle}" Margin="4,0,0,0" Click="BtnExport_Click"/>
+                    </StackPanel>
+
+                    <!-- VIEW RIBBON -->
+                    <StackPanel x:Name="RibbonView" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
+                        <Button Content="⤢ Full Page View" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnToggleFullPage_Click"/>
+                        <Button Content="☰ Toggle Navigation Panes" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnToggleSidebar_Click"/>
+                        <Button x:Name="BtnLayoutSwitcher" Content="⊞ Layout ⌄" ToolTip="Switch sidebar and section tab layout" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnLayoutSwitcher_Click"/>
+                        <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
+                        <Button Content="Format Background ⌄" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnFormatBackground_Click"/>
+                        <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
+                        <Button Content="Zoom In (+)" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnZoomIn_Click"/>
+                        <Button Content="Zoom Out (−)" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnZoomOut_Click"/>
+                        <Button Content="Reset View (100%)" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnZoomReset_Click"/>
+                        <Button Content="Focus PDF" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnFocusPdf_Click"/>
+                    </StackPanel>
+
+                    <!-- CONTEXTUAL TEXT FORMATTING RIBBON (only visible when editing text) -->
+                    <Grid x:Name="RibbonText" Visibility="Collapsed" VerticalAlignment="Center">
+                        <Grid x:Name="TextFormatBarHost"/>
+                    </Grid>
+
+                    <!-- Shared Dropdown Popups (work across all Ribbon Tabs!) -->
+                    <Popup x:Name="ToolConfigPopup" StaysOpen="False" AllowsTransparency="True"
+                           Placement="Bottom" VerticalOffset="4" PopupAnimation="Fade"/>
+                    <Popup x:Name="AddToolPopup" StaysOpen="False" AllowsTransparency="True"
+                           Placement="Bottom" VerticalOffset="4" PopupAnimation="Fade"/>
+                </Grid>
+            </Border>
+
+            <!-- ROW 3: OPTIONAL TOP SECTIONS TAB BAR (OneNote-style coloured rounded folder tabs) -->
+            <Border x:Name="TopSectionsBar" Grid.Row="3" Height="36" Visibility="Collapsed"
+                    Background="{DynamicResource BgDarkest}" BorderBrush="{DynamicResource BorderDark}" BorderThickness="0,0,0,1" Padding="8,4,8,0">
+                <DockPanel LastChildFill="True">
+                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,10,4">
+                        <Button x:Name="BtnTopNotebookPicker" Style="{StaticResource RibbonToolButtonStyle}" Padding="8,4" Margin="0"
+                                ToolTip="Switch notebook, open, create, or open Settings" Click="BtnTopNotebookPicker_Click"/>
+                    </StackPanel>
+                    <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Bottom">
+                            <StackPanel x:Name="TopSectionTabsPanel" Orientation="Horizontal" VerticalAlignment="Bottom"/>
+                            <Button x:Name="BtnTopAddSection" Content="+" ToolTip="New Section"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Width="28" Height="26" Padding="0" Margin="4,0,0,2"
+                                    FontSize="15" FontWeight="SemiBold" Click="BtnAddSection_Click"/>
+                        </StackPanel>
+                    </ScrollViewer>
+                </DockPanel>
+            </Border>
+
+            <!-- ROW 4: SIDEBARS + PAGE CANVAS / SETTINGS PAGE -->
+            <Grid x:Name="WorkspaceGrid" Grid.Row="4">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition x:Name="ColLeft" Width="205"/>
+                    <ColumnDefinition x:Name="ColMid" Width="215"/>
+                    <ColumnDefinition x:Name="ColRight" Width="*"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- COLUMN 1: NOTEBOOKS & SECTIONS LIST -->
+                <Border x:Name="PaneNotebooks" Grid.Column="0" Background="{DynamicResource BgDarkest}" BorderBrush="{DynamicResource BorderDark}" BorderThickness="0,0,1,0">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="34"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <!-- Hamburger toggle + Open / New Notebook -->
+                        <DockPanel Grid.Row="0" Margin="6,4,6,0">
+                            <Button DockPanel.Dock="Left" Content="☰" ToolTip="Hide/Show Navigation Panes"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Padding="6,3" FontSize="14"
+                                    Click="BtnToggleSidebar_Click"/>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                <Button Content="Open" ToolTip="Open a .notes notebook or import a OneNote (.one, .onepkg) file"
+                                        Style="{StaticResource RibbonToolButtonStyle}" FontSize="11" Padding="6,3"
+                                        Foreground="{DynamicResource TextMutedDark}" Click="BtnOpenNotebook_Click"/>
+                                <Button Content="+ New" ToolTip="Create a new .notes notebook file"
+                                        Style="{StaticResource RibbonToolButtonStyle}" FontSize="11" Padding="6,3"
+                                        Foreground="{DynamicResource TextMutedDark}" Click="BtnAddNotebook_Click"/>
+                            </StackPanel>
+                        </DockPanel>
+
+                        <!-- Notebooks & Sections Tree -->
+                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="4,4,4,4">
+                            <StackPanel x:Name="NotebooksTreePanel"/>
+                        </ScrollViewer>
+
+                        <!-- Bottom Footer: + New Section & Settings (matching screenshot) -->
+                        <Border Grid.Row="2" BorderBrush="{DynamicResource BorderDark}" BorderThickness="0,1,0,0" Padding="4,4">
+                            <StackPanel>
+                                <Button Content="+  New Section" Style="{StaticResource SidebarFooterButtonStyle}" Click="BtnAddSection_Click"/>
+                                <Border Height="1" Background="{DynamicResource BorderDark}" Margin="6,3"/>
+                                <Button x:Name="BtnSettings" Style="{StaticResource SidebarFooterButtonStyle}" Click="BtnSettings_Click"/>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                </Border>
+
+                <!-- COLUMN 2: PAGES LIST -->
+                <Border x:Name="PanePages" Grid.Column="1" Background="{DynamicResource BgPagesPane}" BorderBrush="{DynamicResource BorderDark}" BorderThickness="0,0,1,0">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="42"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+
+                        <!-- + Add Page & Sort -->
+                        <DockPanel Grid.Row="0" Margin="10,8,8,6">
+                            <Button DockPanel.Dock="Right" x:Name="BtnSortPages" ToolTip="Sort Pages (None / Alphabetical / Date Created / Date Modified)"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Padding="6,4"
+                                    Click="BtnSortPages_Click"/>
+                            <Button DockPanel.Dock="Left" x:Name="BtnAddPage" Style="{StaticResource OneNotePurpleOutlineButtonStyle}"
+                                    Padding="10,4" HorizontalAlignment="Left" Click="BtnAddPage_Click"/>
+                        </DockPanel>
+
+                        <!-- Scrollable Pages List -->
+                        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="4,0,4,6">
+                            <StackPanel x:Name="PagesListPanel"/>
+                        </ScrollViewer>
+
+                        <!-- Bottom Settings Footer (shown at bottom of Pages list when Sections are at the top) -->
+                        <Border x:Name="PagesSettingsFooter" Grid.Row="2" Visibility="Collapsed"
+                                BorderBrush="{DynamicResource BorderDark}" BorderThickness="0,1,0,0" Padding="4,4">
+                            <Button x:Name="BtnPagesSettings" Style="{StaticResource SidebarFooterButtonStyle}" Click="BtnSettings_Click"/>
+                        </Border>
+                    </Grid>
+                </Border>
+
+                <!-- COLUMN 3: PAGE CANVAS & IN-APP SETTINGS VIEW -->
+                <Grid x:Name="WorkspaceContentGrid" Grid.Column="2">
+                    <!-- Note Page Workspace (Canvas fills entire page so grid/ruled lines flow seamlessly behind & beside the Title!) -->
+                    <Grid x:Name="NoteWorkspacePanel" Background="White" ClipToBounds="True">
+                        <!-- Infinite Right & Bottom Skia Canvas (full bleed including title zone) -->
+                        <Grid x:Name="CanvasHost"/>
+
+                        <!-- Interactive Canvas Widgets Overlay (To-Do Lists & Stopwatches) -->
+                        <Grid x:Name="WidgetsHost"/>
+
+                        <!-- Seamless Floating Page Title (scrolls cleanly with canvas; clicks outside title hit-test straight through!) -->
+                        <Grid x:Name="PageHeaderGrid" Background="{x:Null}" VerticalAlignment="Top" Margin="28,14,16,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+
+                            <!-- TOP-LEFT: Restore sidebar button + OneNote Page Title + Underline + Timestamp -->
+                            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Top" HorizontalAlignment="Left">
+                                <Button x:Name="BtnRestoreSidebar" Content="☰ Notebooks" Visibility="Collapsed"
+                                        Background="{DynamicResource BgCardDark}" Foreground="{DynamicResource TextPrimaryDark}"
+                                        BorderBrush="{DynamicResource BorderDark}" BorderThickness="1"
+                                        Padding="8,4" FontSize="11.5" Cursor="Hand" Margin="0,4,14,0" VerticalAlignment="Top"
+                                        Click="BtnToggleSidebar_Click"/>
+
+                                <StackPanel x:Name="PageTitleBlock" HorizontalAlignment="Left" MinWidth="260" MaxWidth="540">
+                                    <StackPanel.RenderTransform>
+                                        <TranslateTransform x:Name="TitleHeaderTransform"/>
+                                    </StackPanel.RenderTransform>
+                                    <TextBox x:Name="TxtPageTitle"
+                                             FontSize="22"
+                                             FontWeight="Normal"
+                                             Foreground="#1F2937"
+                                             CaretBrush="#1F2937"
+                                             Background="Transparent"
+                                             BorderThickness="0,0,0,1"
+                                             BorderBrush="#D1D5DB"
+                                             Padding="2,0,2,4"
+                                             HorizontalContentAlignment="Left"
+                                             TextChanged="TxtPageTitle_TextChanged"/>
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" Margin="2,4,0,0">
+                                        <TextBlock x:Name="TxtPageDate" Text="" FontSize="11.5" Foreground="#6B7280" Margin="0,0,14,0"/>
+                                        <TextBlock x:Name="TxtPageTime" Text="" FontSize="11.5" Foreground="#6B7280"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </StackPanel>
+
+                            <!-- Far Top-Right: PDF info badge + Remove PDF + Compact Floating Full-Page Expand Icon -->
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
+                                <TextBlock x:Name="TxtPdfBadge" Text="" FontSize="12" Foreground="#6D28D9"
+                                           FontWeight="Medium" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <Button x:Name="BtnRemovePdf" Content="✕" ToolTip="Remove inserted PDF (undoable with Ctrl+Z)"
+                                        Width="22" Height="22" Visibility="Collapsed" Margin="0,0,10,0"
+                                        Background="{DynamicResource BgCardDark}" Foreground="#F87171"
+                                        BorderBrush="{DynamicResource BorderDark}" BorderThickness="1" Cursor="Hand" FontSize="11"
+                                        Click="BtnRemovePdf_Click">
+                                    <Button.Template>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                                                    CornerRadius="4">
+                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BgHoverDark}"/>
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Button.Template>
+                                </Button>
+                                <Button x:Name="BtnCanvasExpand" Content="⤢" ToolTip="Toggle Full Page View (F11)"
+                                        Width="26" Height="26" Background="{DynamicResource BgCardDark}" Foreground="{DynamicResource TextPrimaryDark}"
+                                        BorderBrush="{DynamicResource BorderDark}" BorderThickness="1" Cursor="Hand" FontSize="13"
+                                        Click="BtnToggleFullPage_Click">
+                                    <Button.Template>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                                                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                                                    CornerRadius="4">
+                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="Bd" Property="Background" Value="{DynamicResource BgHoverDark}"/>
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Button.Template>
+                                </Button>
+                            </StackPanel>
+                        </Grid>
+
+                        <!-- Interactive Link Position Picker Floating Banner -->
+                        <Border x:Name="LinkPositionPickerBanner" Visibility="Collapsed"
+                                HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,12,0,0"
+                                Padding="14,8" CornerRadius="10" BorderThickness="1"
+                                Background="{DynamicResource BgCardDark}" BorderBrush="{DynamicResource OneNotePurple}">
+                            <Border.Effect>
+                                <DropShadowEffect Color="Black" BlurRadius="18" ShadowDepth="4" Opacity="0.35"/>
+                            </Border.Effect>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock x:Name="TxtLinkPickerPrompt"
+                                           Text="📍 Scroll to target spot (or tap canvas), then click OK"
+                                           Foreground="{DynamicResource TextPrimaryDark}" FontSize="12.5" FontWeight="SemiBold"
+                                           VerticalAlignment="Center" Margin="0,0,14,0"/>
+                                <Button Content="✓ OK — Use Position" Style="{StaticResource OneNotePurpleOutlineButtonStyle}"
+                                        Padding="12,5" FontWeight="SemiBold" Margin="0,0,6,0"
+                                        Click="BtnConfirmLinkPosition_Click"/>
+                                <Button Content="Cancel" Style="{StaticResource ThemeOptionButtonStyle}"
+                                        Padding="10,5" Click="BtnCancelLinkPosition_Click"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Snapshot Armed Banner -->
+                        <Border x:Name="SnapshotArmedBanner" Visibility="Collapsed"
+                                HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,12,0,0"
+                                Padding="14,7" CornerRadius="10" BorderThickness="1"
+                                Background="{DynamicResource BgCardDark}" BorderBrush="{DynamicResource OneNotePurple}">
+                            <Border.Effect>
+                                <DropShadowEffect Color="Black" BlurRadius="16" ShadowDepth="3" Opacity="0.32"/>
+                            </Border.Effect>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="📷 Drag across the canvas to capture a snapshot"
+                                           Foreground="{DynamicResource TextPrimaryDark}" FontSize="12.5" FontWeight="SemiBold"
+                                           VerticalAlignment="Center" Margin="0,0,12,0"/>
+                                <Button Content="Cancel" Style="{StaticResource ThemeOptionButtonStyle}"
+                                        Padding="10,4" Click="BtnCancelSnapshot_Click"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Floating Toast Notification (Snapshot Copied, Link Copied, etc.) -->
+                        <Border x:Name="CanvasToastBanner" Visibility="Collapsed" IsHitTestVisible="False"
+                                HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,14,0,0"
+                                Padding="14,7" CornerRadius="8" BorderThickness="1"
+                                Background="{DynamicResource BgCardDark}" BorderBrush="{DynamicResource BorderLight}">
+                            <Border.Effect>
+                                <DropShadowEffect Color="Black" BlurRadius="14" ShadowDepth="3" Opacity="0.3"/>
+                            </Border.Effect>
+                            <TextBlock x:Name="TxtCanvasToast" Text=""
+                                       Foreground="{DynamicResource TextPrimaryDark}" FontSize="12.5" FontWeight="SemiBold"/>
+                        </Border>
+                    </Grid>
+
+                    <!-- In-App Settings Page Host -->
+                    <Grid x:Name="SettingsHost" Visibility="Collapsed"/>
+                </Grid>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

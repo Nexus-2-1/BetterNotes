@@ -1,0 +1,24 @@
+# Build outputs & IDE files
+bin/
+obj/
+publish/
+.vs/
+*.user
+*.suo
+*.db
+*.db-shm
+*.db-wal
+
+# Local development scripts & scratch files (kept local on dev PC only)
+scripts/
+publish.bat
+run.bat
+setup.inf
+setup.rpt
+
+# Local ML models & checkpoints
+*.onnx
+*.onnx.data
+*.pt
+*.pth
+src/BetterNotes.Core/Assets/Models/
