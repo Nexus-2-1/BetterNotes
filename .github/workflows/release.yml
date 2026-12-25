@@ -1,0 +1,178 @@
+name: Build, Sign & Release (Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build & sign (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-sign:
+    # SignPath Foundation requires GitHub-hosted runners for OSS code signing
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ github.event.inputs.tag }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+          $cleanVer = $tag.TrimStart('v')
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$cleanVer" >> $env:GITHUB_OUTPUT
+          Write-Host "Building BetterNotes $tag (AssemblyVersion=$cleanVer)"
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Restore & Run Unit Tests
+        shell: pwsh
+        run: |
+          dotnet restore BetterNotes.sln
+          dotnet test BetterNotes.sln -c Release --no-restore
+
+      - name: Publish single-file BetterNotes.exe (win-x64)
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          dotnet publish src\BetterNotes.App\BetterNotes.App.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:Version=$v `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -o out\app
+
+      # ------------------------------------------------------------------
+      # Stage 1: Sign BetterNotes.exe (used for Portable AND inside Setup)
+      # ------------------------------------------------------------------
+      - name: Upload unsigned BetterNotes.exe for SignPath
+        id: upload-app
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-betternotes-exe
+          path: out\app\BetterNotes.exe
+          if-no-files-found: error
+
+      - name: Sign BetterNotes.exe via SignPath Foundation
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+          organization-id: '${{ secrets.SIGNPATH_ORGANIZATION_ID }}'
+          project-slug: '${{ vars.SIGNPATH_PROJECT_SLUG || ''BetterNotes'' }}'
+          signing-policy-slug: '${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || ''release-signing'' }}'
+          github-artifact-id: '${{ steps.upload-app.outputs.artifact-id }}'
+          wait-for-completion: true
+          output-artifact-directory: 'out\signed-app'
+
+      - name: Prepare Portable EXE & Signed Input for Installer
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          New-Item -ItemType Directory -Force -Path out\release | Out-Null
+
+          $signedExe = "out\signed-app\BetterNotes.exe"
+          if (Test-Path $signedExe) {
+            Write-Host "Using SignPath-signed BetterNotes.exe"
+            Copy-Item -Force $signedExe "out\app\BetterNotes.exe"
+          } else {
+            Write-Host "::warning::SIGNPATH_API_TOKEN not configured yet — continuing with unsigned BetterNotes.exe"
+          }
+
+          Copy-Item -Force "out\app\BetterNotes.exe" "out\release\BetterNotes-$tag-Portable.exe"
+
+      # ------------------------------------------------------------------
+      # Stage 2: Build & Sign Inno Setup Installer (contains signed app)
+      # ------------------------------------------------------------------
+      - name: Compile Windows Installer (Inno Setup 6)
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+
+          $srcExe = (Resolve-Path "out\app\BetterNotes.exe").Path
+          New-Item -ItemType Directory -Force -Path "out\setup" | Out-Null
+          $outDir = (Resolve-Path "out\setup").Path
+
+          & $iscc "/DAppVersion=$v" "/DSourceExe=$srcExe" "/DOutputDir=$outDir" "installer\BetterNotes.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload unsigned Setup EXE for SignPath
+        id: upload-setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-betternotes-setup
+          path: out\setup\BetterNotes-v${{ steps.ver.outputs.version }}-Setup.exe
+          if-no-files-found: error
+
+      - name: Sign Setup EXE via SignPath Foundation
+        if: ${{ secrets.SIGNPATH_API_TOKEN != '' && secrets.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+          organization-id: '${{ secrets.SIGNPATH_ORGANIZATION_ID }}'
+          project-slug: '${{ vars.SIGNPATH_PROJECT_SLUG || ''BetterNotes'' }}'
+          signing-policy-slug: '${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || ''release-signing'' }}'
+          github-artifact-id: '${{ steps.upload-setup.outputs.artifact-id }}'
+          wait-for-completion: true
+          output-artifact-directory: 'out\signed-setup'
+
+      - name: Finalize Release Assets
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $setupName = "BetterNotes-v$v-Setup.exe"
+          $signedSetup = "out\signed-setup\$setupName"
+          if (Test-Path $signedSetup) {
+            Write-Host "Using SignPath-signed $setupName"
+            Copy-Item -Force $signedSetup "out\release\BetterNotes-$tag-Setup.exe"
+          } else {
+            Copy-Item -Force "out\setup\$setupName" "out\release\BetterNotes-$tag-Setup.exe"
+          }
+          Get-ChildItem out\release | Select-Object Name, Length
+
+      # ------------------------------------------------------------------
+      # Stage 3: Publish / Update GitHub Release with both EXEs
+      # ------------------------------------------------------------------
+      - name: Upload Signed EXEs to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $setupFile = "out\release\BetterNotes-$tag-Setup.exe"
+          $portableFile = "out\release\BetterNotes-$tag-Portable.exe"
+
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $setupFile $portableFile --clobber
+          } else {
+            gh release create $tag $setupFile $portableFile --title "BetterNotes $tag" --generate-notes
+          }

@@ -60,3 +60,13 @@ dotnet publish src\BetterNotes.App\BetterNotes.App.csproj -c Release -r win-x64 
 To compile the Windows installer, build `installer\BetterNotes.iss` with [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 </details>
+
+---
+
+## Code Signing Policy & Privacy
+
+- **Code Signing:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+- **Team Roles:** Committers, reviewers, and approvers are the repository maintainers ([Nexus-2-1](https://github.com/Nexus-2-1)).
+- **Privacy:** BetterNotes is a 100% offline-first desktop application. It does not collect telemetry, analytics, or personal data. The only optional network request is checking GitHub Releases for new app versions (which can be disabled in **Settings → About & Updates**).
+- **License:** [MIT License](LICENSE)
+
