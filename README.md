@@ -1,10 +1,8 @@
-<p align="center">
-  <img src="src/BetterNotes.App/Assets/SplashScreen.png" alt="BetterNotes" width="520" />
-</p>
-
 # BetterNotes
 
 **A fast, clean, native Windows note-taking app** — built for handwritten notes, PDF annotation, and everyday organization, without the clutter or subscription.
+
+![BetterNotes Screenshot](assets/screenshot.jpg)
 
 ---
 
@@ -63,10 +61,5 @@ To compile the Windows installer, build `installer\BetterNotes.iss` with [Inno S
 
 ---
 
-## Code Signing Policy & Privacy
-
-- **Code Signing:** Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-- **Team Roles:** Committers, reviewers, and approvers are the repository maintainers ([Nexus-2-1](https://github.com/Nexus-2-1)).
-- **Privacy:** BetterNotes is a 100% offline-first desktop application. It does not collect telemetry, analytics, or personal data. The only optional network request is checking GitHub Releases for new app versions (which can be disabled in **Settings → About & Updates**).
-- **License:** [MIT License](LICENSE)
+Licensed under the [MIT License](LICENSE).
 
