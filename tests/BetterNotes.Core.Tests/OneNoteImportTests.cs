@@ -1235,6 +1235,64 @@ public class OneNoteImportTests : IDisposable
         Assert.Equal("Übung ÄÖÜ ß", note.Text);
     }
 
+    [Theory]
+    [InlineData("#9BBCE8")] // OneNote pastel blue
+    [InlineData("#B0D99B")] // OneNote pastel green
+    [InlineData("#C0A9DE")] // OneNote pastel purple
+    [InlineData("#F7E38D")] // OneNote pastel yellow
+    [InlineData("#EE9A9A")] // OneNote pastel coral/red
+    [InlineData("#E6A9C5")] // OneNote pastel pink/magenta
+    [InlineData("#A1DCE6")] // OneNote pastel teal
+    public void NormalizeImportedSectionColor_EnrichesOneNotePastelsIntoVividTabColors(string pastelHex)
+    {
+        string normalized = OneNoteImportWriter.NormalizeImportedSectionColor(pastelHex);
+        Assert.StartsWith("#", normalized);
+        Assert.Equal(7, normalized.Length);
+
+        byte r = Convert.ToByte(normalized.Substring(1, 2), 16);
+        byte g = Convert.ToByte(normalized.Substring(3, 2), 16);
+        byte b = Convert.ToByte(normalized.Substring(5, 2), 16);
+
+        double max = Math.Max(r, Math.Max(g, b)) / 255.0;
+        double min = Math.Min(r, Math.Min(g, b)) / 255.0;
+        double lum = (max + min) * 0.5;
+        double sat = (max - min) < 1e-6 ? 0 : (lum > 0.5 ? (max - min) / (2.0 - max - min) : (max - min) / (max + min));
+
+        // Must no longer be washed-out pastel: rich lightness [0.34..0.52] and vivid saturation >= 0.50
+        Assert.InRange(lum, 0.34, 0.52);
+        Assert.True(sat >= 0.50, $"Expected vivid saturation for {pastelHex} -> {normalized}, got S={sat:F2}");
+    }
+
+    [Fact]
+    public void NormalizeImportedSectionColor_LeavesAlreadyVividColorsExact()
+    {
+        Assert.Equal("#6B3FA0", OneNoteImportWriter.NormalizeImportedSectionColor("#6B3FA0"));
+        Assert.Equal("#2E7D32", OneNoteImportWriter.NormalizeImportedSectionColor("#2E7D32"));
+        Assert.Equal("#9E1B24", OneNoteImportWriter.NormalizeImportedSectionColor("#9E1B24"));
+    }
+
+    [Fact]
+    public void OneNoteBinaryParser_PreservesExactPageOrderAndThreeLevelHierarchy()
+    {
+        var pages = new List<OneNoteExportPageInput>
+        {
+            new() { Title = "Chapter 1", IndentLevel = 0, Document = new PageDocument { PageId = "c1" } },
+            new() { Title = "Section 1.1", IndentLevel = 1, Document = new PageDocument { PageId = "c11" } },
+            new() { Title = "Detail 1.1.1", IndentLevel = 2, Document = new PageDocument { PageId = "c111" } },
+            new() { Title = "Section 1.2", IndentLevel = 1, Document = new PageDocument { PageId = "c12" } },
+            new() { Title = "Chapter 2", IndentLevel = 0, Document = new PageDocument { PageId = "c2" } },
+            new() { Title = "Section 2.1", IndentLevel = 1, Document = new PageDocument { PageId = "c21" } }
+        };
+
+        byte[] oneBytes = OneNoteBinaryWriter.BuildOneSectionBytes(pages, sectionColorHex: "#3B82F6");
+        var parsed = OneNoteBinaryParser.ParseOneSectionBytes(oneBytes, "HierarchyTest");
+
+        Assert.Equal(6, parsed.Pages.Count);
+        Assert.Equal(
+            new[] { ("Chapter 1", 0), ("Section 1.1", 1), ("Detail 1.1.1", 2), ("Section 1.2", 1), ("Chapter 2", 0), ("Section 2.1", 1) },
+            parsed.Pages.Select(p => (p.Title, p.IndentLevel)).ToArray());
+    }
+
     private static void Align4(MemoryStream ms)
     {
         while (ms.Position % 4 != 0) ms.WriteByte(0);

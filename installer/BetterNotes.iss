@@ -4,15 +4,15 @@
 ;   BetterNotes-vX.Y.Z-Setup.exe /SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 
 #ifndef SourceExe
-  #define SourceExe "..\publish\BetterNotes-v1.0.0\BetterNotes.exe"
+  #define SourceExe "..\publish\BetterNotes-v1.1.0\BetterNotes.exe"
 #endif
 
 #ifndef OutputDir
-  #define OutputDir "..\publish\BetterNotes-v1.0.0"
+  #define OutputDir "..\publish\BetterNotes-v1.1.0"
 #endif
 
 [Setup]

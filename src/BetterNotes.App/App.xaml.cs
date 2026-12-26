@@ -2,6 +2,8 @@ using System.IO;
 using System.IO.Pipes;
 using System.Text;
 using System.Windows;
+using System.Windows.Threading;
+using BetterNotes.App.Dialogs;
 
 namespace BetterNotes.App;
 
@@ -78,8 +80,10 @@ public partial class App : Application
         }
     }
 
-    protected override void OnStartup(StartupEventArgs e)
+    protected override async void OnStartup(StartupEventArgs e)
     {
+        ShutdownMode = ShutdownMode.OnExplicitShutdown;
+
         var fileArgs = e.Args
             .Select(a => a.Trim().Trim('"'))
             .Where(a => !string.IsNullOrWhiteSpace(a) && File.Exists(a))
@@ -95,6 +99,48 @@ public partial class App : Application
 
         StartPipeServer();
         base.OnStartup(e);
+
+        StartupSplashWindow? liveSplash = null;
+        try
+        {
+            liveSplash = new StartupSplashWindow();
+            liveSplash.Show();
+            liveSplash.SetProgress(0.12, "Starting workspace...", creepCeiling: 0.30);
+
+            // Hand off seamlessly from the static Win32 PNG splash to our live progress splash window
+            CloseStartupSplash(0);
+
+            // Yield briefly so WPF paints the live splash immediately before constructing MainWindow
+            await Dispatcher.Yield(DispatcherPriority.Render);
+
+            liveSplash.SetProgress(0.24, "Preparing workspace...", creepCeiling: 0.42);
+            var mainWindow = new MainWindow();
+            MainWindow = mainWindow;
+
+            await mainWindow.InitializeForStartupAsync((fraction, status) =>
+            {
+                // Map notebook loading [0..1] into splash progress [0.28..0.96]
+                double mapped = 0.28 + Math.Clamp(fraction, 0.0, 1.0) * 0.68;
+                liveSplash.SetProgress(mapped, status, creepCeiling: Math.Min(0.95, mapped + 0.14));
+            });
+
+            liveSplash.SetProgress(1.0, "Ready");
+            await Task.Delay(70);
+
+            ShutdownMode = ShutdownMode.OnMainWindowClose;
+            mainWindow.Show();
+            mainWindow.Activate();
+
+            liveSplash.Close();
+            liveSplash = null;
+        }
+        catch
+        {
+            CloseStartupSplash(0);
+            try { liveSplash?.Close(); } catch { }
+            ShutdownMode = ShutdownMode.OnMainWindowClose;
+            throw;
+        }
     }
 
     protected override void OnExit(ExitEventArgs e)

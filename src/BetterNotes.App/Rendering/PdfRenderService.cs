@@ -85,7 +85,7 @@ public sealed class PdfRenderService : IPdfPageBitmapProvider
             try
             {
                 PdfiumGate.EnsureInitialized();
-                lock (PdfiumGate.SyncRoot)
+                using (PdfiumGate.AcquireHighPriority())
                 {
                     nint doc = Native.FPDF_LoadDocument(filePath, null);
                     if (doc != 0)
@@ -129,7 +129,7 @@ public sealed class PdfRenderService : IPdfPageBitmapProvider
 
             using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             IReadOnlyList<System.Drawing.SizeF> sizes;
-            lock (PdfiumGate.SyncRoot)
+            using (PdfiumGate.AcquireHighPriority())
             {
                 sizes = Conversion.GetPageSizes(stream, leaveOpen: false).ToList();
             }
@@ -345,7 +345,7 @@ public sealed class PdfRenderService : IPdfPageBitmapProvider
         try
         {
             PdfiumGate.EnsureInitialized();
-            lock (PdfiumGate.SyncRoot)
+            using (PdfiumGate.AcquireHighPriority())
             {
                 if (_disposed) return null;
 
@@ -412,7 +412,7 @@ public sealed class PdfRenderService : IPdfPageBitmapProvider
             BackgroundColor: SKColors.White);
 
         SKBitmap fallbackBmp;
-        lock (PdfiumGate.SyncRoot)
+        using (PdfiumGate.AcquireHighPriority())
         {
             if (_disposed) return null;
             fallbackBmp = Conversion.ToImage(stream, page: new Index(pageIndex), leaveOpen: false, password: null, options: options);
@@ -471,7 +471,7 @@ public sealed class PdfRenderService : IPdfPageBitmapProvider
 
     private void CloseAllOpenDocuments()
     {
-        lock (PdfiumGate.SyncRoot)
+        using (PdfiumGate.AcquireHighPriority())
         {
             foreach (var entry in _openDocs.Values)
             {

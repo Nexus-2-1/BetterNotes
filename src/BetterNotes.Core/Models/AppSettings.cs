@@ -31,6 +31,8 @@ public sealed class AppSettings
     public PagesPanePosition PagesPosition { get; set; } = PagesPanePosition.Left;
     public SectionsPanePosition SectionsPosition { get; set; } = SectionsPanePosition.Left;
     public bool HasIndependentLayoutSettings { get; set; }
+    public double NotebooksPaneWidth { get; set; } = 205.0;
+    public double PagesPaneWidth { get; set; } = 215.0;
     public PaperBackground DefaultBackground { get; set; } = PaperBackground.Blank;
     public double DefaultBackgroundSpacing { get; set; } = 28.0;
     public uint DefaultBackgroundLineColorArgb { get; set; } = 0xFF93C5FDu;
@@ -68,6 +70,8 @@ public sealed class AppSettings
 
     public void NormalizeWidgetDefaults()
     {
+        NotebooksPaneWidth = NormalizeFinite(NotebooksPaneWidth, 205.0, 130.0, 480.0);
+        PagesPaneWidth = NormalizeFinite(PagesPaneWidth, 215.0, 140.0, 520.0);
         DefaultTodoWidth = NormalizeFinite(DefaultTodoWidth, 280.0, 210.0, 760.0);
         DefaultTodoHeight = NormalizeFinite(DefaultTodoHeight, 240.0, 155.0, 760.0);
         DefaultTodoContentScale = NormalizeFinite(DefaultTodoContentScale, 1.0, 0.25, 3.2);

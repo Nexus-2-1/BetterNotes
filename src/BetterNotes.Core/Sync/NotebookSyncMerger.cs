@@ -270,8 +270,8 @@ public static class NotebookSyncMerger
     }
 
     public static (bool HierarchyChanged, HashSet<string> ChangedPageIds) MergeNotebookStores(
-        NotebookFileStore targetStore,
-        NotebookFileStore sourceStore)
+        INotebookStore targetStore,
+        INotebookStore sourceStore)
     {
         var targetNb = targetStore.LoadNotebook();
         var sourceNb = sourceStore.LoadNotebook();
@@ -281,7 +281,7 @@ public static class NotebookSyncMerger
 
         foreach (var (assetId, fileName, bytes) in sourceStore.ReadAllEmbeddedAssets())
         {
-            if (targetStore.TryReadEmbeddedBytes(assetId) == null)
+            if (!targetStore.HasEmbeddedPdf(assetId))
             {
                 targetStore.StoreEmbeddedAsset(assetId, fileName, bytes);
             }

@@ -54,18 +54,35 @@
                                FontSize="12" VerticalAlignment="Center" Margin="10,0,0,0"/>
                 </StackPanel>
 
-                <!-- Center Search Box (Pages + PDF Text Search) -->
-                <Border Grid.Column="1" MaxWidth="520" Height="24" CornerRadius="4"
+                <!-- Center Search Box (Page / Section / Notebook — PDF, Text & Handwriting) -->
+                <Border Grid.Column="1" MaxWidth="680" Height="24" CornerRadius="4"
                         Background="{DynamicResource BgInputDark}" BorderBrush="{DynamicResource BorderDark}" BorderThickness="1"
-                        HorizontalAlignment="Stretch" VerticalAlignment="Center" Margin="24,0"
+                        HorizontalAlignment="Stretch" VerticalAlignment="Center" Margin="20,0"
                         shell:WindowChrome.IsHitTestVisibleInChrome="True">
-                    <DockPanel Margin="8,0,4,0">
+                    <DockPanel Margin="8,0,3,0">
                         <TextBlock DockPanel.Dock="Left" Text="🔍" Foreground="{DynamicResource TextMutedDark}" FontSize="11"
                                    VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <Border DockPanel.Dock="Right" Background="{DynamicResource BgDarkest}" CornerRadius="3"
+                                Padding="1" Margin="5,1,0,1" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal">
+                                <Button x:Name="BtnScopePage" Content="Page" Tag="Page"
+                                        ToolTip="Search only the current page (PDF, text &amp; handwriting)"
+                                        Style="{StaticResource ActiveRibbonToolButtonStyle}" Padding="6,0" Margin="0" FontSize="10" Height="18"
+                                        Click="BtnSearchScopeOption_Click"/>
+                                <Button x:Name="BtnScopeSection" Content="Section" Tag="Section"
+                                        ToolTip="Search every page in the current section"
+                                        Style="{StaticResource RibbonToolButtonStyle}" Padding="6,0" Margin="1,0,0,0" FontSize="10" Height="18"
+                                        Foreground="{DynamicResource TextMutedDark}" Click="BtnSearchScopeOption_Click"/>
+                                <Button x:Name="BtnScopeNotebook" Content="Notebook" Tag="Notebook"
+                                        ToolTip="Search every section &amp; page in the current notebook"
+                                        Style="{StaticResource RibbonToolButtonStyle}" Padding="6,0" Margin="1,0,0,0" FontSize="10" Height="18"
+                                        Foreground="{DynamicResource TextMutedDark}" Click="BtnSearchScopeOption_Click"/>
+                            </StackPanel>
+                        </Border>
                         <StackPanel x:Name="PdfSearchNavPanel" DockPanel.Dock="Right" Orientation="Horizontal"
                                     VerticalAlignment="Center" Visibility="Collapsed" Margin="4,0,0,0">
                             <TextBlock x:Name="TxtPdfSearchCount" Text="" Foreground="{DynamicResource OneNotePurple}"
-                                       FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                       FontSize="10.5" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,5,0"/>
                             <Button x:Name="BtnPdfSearchPrev" Content="▲" ToolTip="Previous match (Shift+Enter)"
                                     Style="{StaticResource RibbonToolButtonStyle}" Padding="4,0" Margin="0" FontSize="9" Height="18"
                                     Click="BtnPdfSearchPrev_Click"/>
@@ -82,7 +99,7 @@
                                      VerticalContentAlignment="Center"
                                      TextChanged="TxtSearchPages_TextChanged"
                                      PreviewKeyDown="TxtSearchPages_PreviewKeyDown"/>
-                            <TextBlock x:Name="TxtSearchPlaceholder" Text="Search pages, PDFs, text &amp; handwriting..." Foreground="{DynamicResource TextMutedDark}"
+                            <TextBlock x:Name="TxtSearchPlaceholder" Text="Search page (PDF, text &amp; handwriting)..." Foreground="{DynamicResource TextMutedDark}"
                                        FontSize="12" VerticalAlignment="Center" IsHitTestVisible="False" Margin="2,0,0,0"/>
                         </Grid>
                     </DockPanel>
@@ -275,7 +292,9 @@
             <Grid x:Name="WorkspaceGrid" Grid.Row="4">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition x:Name="ColLeft" Width="205"/>
+                    <ColumnDefinition x:Name="ColSplit1" Width="4"/>
                     <ColumnDefinition x:Name="ColMid" Width="215"/>
+                    <ColumnDefinition x:Name="ColSplit2" Width="4"/>
                     <ColumnDefinition x:Name="ColRight" Width="*"/>
                 </Grid.ColumnDefinitions>
 
@@ -319,8 +338,35 @@
                     </Grid>
                 </Border>
 
+                <!-- RESIZE SPLITTER 1 -->
+                <GridSplitter x:Name="PaneSplitter1" Grid.Column="1" Width="4" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                              ResizeDirection="Columns" ResizeBehavior="PreviousAndNext" Cursor="SizeWE"
+                              Background="Transparent" ShowsPreview="False" DragCompleted="PaneSplitter_DragCompleted">
+                    <GridSplitter.Template>
+                        <ControlTemplate TargetType="GridSplitter">
+                            <Border x:Name="SplitBar" Background="Transparent">
+                                <Border x:Name="SplitLine" Width="1" HorizontalAlignment="Center" Background="{DynamicResource BorderDark}" Opacity="0.6"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="SplitLine" Property="Width" Value="2"/>
+                                    <Setter TargetName="SplitLine" Property="Background" Value="{DynamicResource OneNotePurple}"/>
+                                    <Setter TargetName="SplitLine" Property="Opacity" Value="1"/>
+                                </Trigger>
+                                <Trigger Property="IsDragging" Value="True">
+                                    <Setter TargetName="SplitLine" Property="Width" Value="2"/>
+                                    <Setter TargetName="SplitLine" Property="Background" Value="{DynamicResource OneNotePurple}"/>
+                                    <Setter TargetName="SplitLine" Property="Opacity" Value="1"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </GridSplitter.Template>
+                </GridSplitter>
+
                 <!-- COLUMN 2: PAGES LIST -->
-                <Border x:Name="PanePages" Grid.Column="1" Background="{DynamicResource BgPagesPane}" BorderBrush="{DynamicResource BorderDark}" BorderThickness="0,0,1,0">
+                <Border x:Name="PanePages" Grid.Column="2" Focusable="True" FocusVisualStyle="{x:Null}"
+                        PreviewMouseDown="PanePages_PreviewMouseDown"
+                        Background="{DynamicResource BgPagesPane}" BorderBrush="{DynamicResource BorderDark}" BorderThickness="0,0,1,0">
                     <Grid>
                         <Grid.RowDefinitions>
                             <RowDefinition Height="42"/>
@@ -350,8 +396,33 @@
                     </Grid>
                 </Border>
 
+                <!-- RESIZE SPLITTER 2 -->
+                <GridSplitter x:Name="PaneSplitter2" Grid.Column="3" Width="4" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                              ResizeDirection="Columns" ResizeBehavior="PreviousAndNext" Cursor="SizeWE"
+                              Background="Transparent" ShowsPreview="False" DragCompleted="PaneSplitter_DragCompleted">
+                    <GridSplitter.Template>
+                        <ControlTemplate TargetType="GridSplitter">
+                            <Border x:Name="SplitBar" Background="Transparent">
+                                <Border x:Name="SplitLine" Width="1" HorizontalAlignment="Center" Background="{DynamicResource BorderDark}" Opacity="0.6"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="SplitLine" Property="Width" Value="2"/>
+                                    <Setter TargetName="SplitLine" Property="Background" Value="{DynamicResource OneNotePurple}"/>
+                                    <Setter TargetName="SplitLine" Property="Opacity" Value="1"/>
+                                </Trigger>
+                                <Trigger Property="IsDragging" Value="True">
+                                    <Setter TargetName="SplitLine" Property="Width" Value="2"/>
+                                    <Setter TargetName="SplitLine" Property="Background" Value="{DynamicResource OneNotePurple}"/>
+                                    <Setter TargetName="SplitLine" Property="Opacity" Value="1"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </GridSplitter.Template>
+                </GridSplitter>
+
                 <!-- COLUMN 3: PAGE CANVAS & IN-APP SETTINGS VIEW -->
-                <Grid x:Name="WorkspaceContentGrid" Grid.Column="2">
+                <Grid x:Name="WorkspaceContentGrid" Grid.Column="4">
                     <!-- Note Page Workspace (Canvas fills entire page so grid/ruled lines flow seamlessly behind & beside the Title!) -->
                     <Grid x:Name="NoteWorkspacePanel" Background="White" ClipToBounds="True">
                         <!-- Infinite Right & Bottom Skia Canvas (full bleed including title zone) -->

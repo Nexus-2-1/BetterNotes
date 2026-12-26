@@ -1,27 +1,107 @@
-using System.Collections.Concurrent;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using BetterNotes.Core.Models;
+using BetterNotes.Core.Search;
 
 namespace BetterNotes.App.Rendering;
 
 /// <summary>
-/// Process-wide synchronization lock for native pdfium.dll calls (PDFium is not thread-safe across threads).
+/// Process-wide priority synchronization gate for native <c>pdfium.dll</c> calls.
+/// PDFium is NOT thread-safe across threads; this gate strictly serializes all native calls while
+/// giving interactive rendering (<see cref="PdfRenderService"/>) and <c>SearchPageHighlighter</c>
+/// priority over Phase 2 background PDF text extraction.
 /// </summary>
 internal static class PdfiumGate
 {
-    public static readonly object SyncRoot = new();
-    private static bool _initialized;
+    private static readonly SemaphoreSlim Gate = new(1, 1);
+    private static readonly object InitLock = new();
+    private static int _highPriorityWaiters;
+    private static volatile bool _initialized;
+
+    public static bool HasHighPriorityWaiters => Volatile.Read(ref _highPriorityWaiters) > 0;
 
     public static void EnsureInitialized()
     {
         if (_initialized) return;
-        lock (SyncRoot)
+        lock (InitLock)
         {
             if (_initialized) return;
-            FPDF_InitLibrary();
-            _initialized = true;
+            Gate.Wait();
+            try
+            {
+                if (!_initialized)
+                {
+                    FPDF_InitLibrary();
+                    _initialized = true;
+                }
+            }
+            finally
+            {
+                Gate.Release();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Acquires exclusive PDFium access with high priority (for interactive rendering &amp; active page highlighting).
+    /// </summary>
+    public static Lease AcquireHighPriority()
+    {
+        Interlocked.Increment(ref _highPriorityWaiters);
+        try
+        {
+            Gate.Wait();
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _highPriorityWaiters);
+        }
+        return new Lease(acquired: true);
+    }
+
+    /// <summary>
+    /// Acquires exclusive PDFium access for background Phase 2 indexing, politely yielding whenever
+    /// high-priority rendering or active-page highlighting is waiting.
+    /// Returns a non-acquired lease if <paramref name="shouldStop"/> becomes true while waiting.
+    /// </summary>
+    public static Lease AcquireBackground(Func<bool>? shouldStop = null)
+    {
+        while (true)
+        {
+            if (shouldStop?.Invoke() == true)
+            {
+                return new Lease(acquired: false);
+            }
+
+            if (HasHighPriorityWaiters)
+            {
+                Thread.Sleep(2);
+                continue;
+            }
+
+            if (Gate.Wait(15))
+            {
+                return new Lease(acquired: true);
+            }
+        }
+    }
+
+    public readonly struct Lease : IDisposable
+    {
+        public bool Acquired { get; }
+
+        public Lease(bool acquired)
+        {
+            Acquired = acquired;
+        }
+
+        public void Dispose()
+        {
+            if (Acquired)
+            {
+                Gate.Release();
+            }
         }
     }
 
@@ -85,7 +165,6 @@ public sealed class PdfPageTextLayout
             var box = CharBoxes[i];
             if (box.IsEmpty) continue;
 
-            // Direct hit inside expanded char box
             double padY = Math.Max(0.004, box.Height * 0.25);
             double padX = Math.Max(0.002, box.Width * 0.25);
             if (u >= box.Left - padX && u <= box.Right + padX &&
@@ -95,7 +174,6 @@ public sealed class PdfPageTextLayout
                 break;
             }
 
-            // Same visual line check (heavily preferred when dragging horizontally past end of line)
             if (v >= box.Top - padY && v <= box.Bottom + padY)
             {
                 double dx = u < box.Left ? (box.Left - u) : (u > box.Right ? (u - box.Right) : 0.0);
@@ -106,7 +184,6 @@ public sealed class PdfPageTextLayout
                 }
             }
 
-            // Overall nearest character (weighted vertically so lines feel natural)
             double cx = box.CenterX;
             double cy = box.CenterY;
             double ddx = u - cx;
@@ -153,8 +230,7 @@ public sealed class PdfPageTextLayout
         int len = end - start + 1;
         if (len <= 0) return string.Empty;
 
-        var raw = Text.Substring(start, len);
-        // Clean PDFium soft-hyphen / stray \r\n normalization for clean clipboard paste
+        var raw = Text.AsSpan(start, len);
         var sb = new StringBuilder(raw.Length);
         for (int i = 0; i < raw.Length; i++)
         {
@@ -254,34 +330,45 @@ public sealed class PdfPageTextLayout
 }
 
 /// <summary>
-/// High-performance PDFium text extraction, selection hit-testing, and full-document search service.
-/// Uses the native pdfium.dll already bundled by PDFtoImage with zero extra dependencies.
+/// Crash-safe, memory-bounded PDFium text extraction, selection hit-testing, and per-page search service.
+/// Routes all native <c>pdfium.dll</c> calls through <see cref="PdfiumGate"/>, validates inputs &amp; bounds
+/// before marshaling, persists per-page text into <see cref="SearchIndexStore"/>, and skips poison-pill PDFs.
 /// </summary>
 public sealed class PdfTextService
 {
     private const int NormScale = 10000;
-    private const int MaxCachedPageLayouts = 40;
+    private const int MaxCachedPageLayouts = 64;
+    private const int MaxCachedPlainTextDocs = 24;
+    private const int MaxSupportedPdfPages = 20000;
+    private const int MaxSupportedCharsPerPage = 2_000_000;
 
     private readonly Func<string, string?>? _embeddedPdfResolver;
+    private readonly SearchIndexStore? _indexStore;
+
     private readonly object _layoutCacheLock = new();
     private readonly Dictionary<(string DiskPath, int PageIndex), PdfPageTextLayout> _layoutCache = new();
     private readonly LinkedList<(string DiskPath, int PageIndex)> _layoutLru = new();
 
-    // Plain-text index per PDF disk path (for sub-2ms searches across 1000-page PDFs)
-    private readonly ConcurrentDictionary<string, string[]> _documentPlainTextCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _plainTextCacheLock = new();
+    private readonly Dictionary<string, string[]> _documentPlainTextCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<string> _plainTextLru = new();
 
-    public PdfTextService(Func<string, string?>? embeddedPdfResolver = null)
+    public PdfTextService(Func<string, string?>? embeddedPdfResolver = null, SearchIndexStore? indexStore = null)
     {
         _embeddedPdfResolver = embeddedPdfResolver;
+        _indexStore = indexStore;
     }
 
-    public string? ResolvePdfDiskPath(PdfPlacement pdf)
+    public string? ResolvePdfDiskPath(PdfPlacement pdf) => ResolvePdfDiskPath(pdf, null);
+
+    public string? ResolvePdfDiskPath(PdfPlacement pdf, Func<string, string?>? customEmbeddedResolver)
     {
-        if (!string.IsNullOrWhiteSpace(pdf.EmbeddedAssetId) && _embeddedPdfResolver != null)
+        var resolver = customEmbeddedResolver ?? _embeddedPdfResolver;
+        if (!string.IsNullOrWhiteSpace(pdf.EmbeddedAssetId) && resolver != null)
         {
             try
             {
-                var cached = _embeddedPdfResolver(pdf.EmbeddedAssetId);
+                var cached = resolver(pdf.EmbeddedAssetId);
                 if (!string.IsNullOrWhiteSpace(cached) && File.Exists(cached))
                 {
                     return cached;
@@ -318,6 +405,11 @@ public sealed class PdfTextService
             }
         }
 
+        if (!IsValidPdfFileHeader(diskPath, out _))
+        {
+            return null;
+        }
+
         PdfPageTextLayout? extracted = ExtractPageTextLayoutFromPdfium(diskPath, pageIndex);
         if (extracted == null) return null;
 
@@ -327,9 +419,9 @@ public sealed class PdfTextService
             {
                 _layoutCache[key] = extracted;
                 _layoutLru.AddFirst(key);
-                while (_layoutLru.Count > MaxCachedPageLayouts)
+                while (_layoutLru.Count > MaxCachedPageLayouts && _layoutLru.Last != null)
                 {
-                    var oldest = _layoutLru.Last!.Value;
+                    var oldest = _layoutLru.Last.Value;
                     _layoutLru.RemoveLast();
                     _layoutCache.Remove(oldest);
                 }
@@ -340,10 +432,284 @@ public sealed class PdfTextService
     }
 
     /// <summary>
-    /// Searches all PDF placements on a single PageDocument and returns exact world-space highlight rectangles.
-    /// Fast even on 1000-page PDFs because plain text is scanned first and char boxes are only loaded for matching pages.
+    /// Fast path: returns cached plain text pages from RAM or persistent per-page SQLite table
+    /// without touching pdfium.dll. Returns null if not yet fully indexed.
     /// </summary>
-    public List<PdfSearchMatch> SearchDocumentPdfs(PageDocument doc, string query, CancellationToken ct = default)
+    public string[]? TryGetCachedPageTexts(string cacheKey)
+    {
+        if (string.IsNullOrWhiteSpace(cacheKey)) return null;
+
+        lock (_plainTextCacheLock)
+        {
+            if (_documentPlainTextCache.TryGetValue(cacheKey, out var ram))
+            {
+                return ram;
+            }
+        }
+
+        if (_indexStore != null)
+        {
+            var persisted = _indexStore.TryGetPdfPageTexts(cacheKey);
+            if (persisted != null)
+            {
+                CachePlainTextInRam(cacheKey, persisted);
+                return persisted;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Returns plain text per page for a PDF placement, reading from RAM or persistent per-page
+    /// <see cref="SearchIndexStore"/> when available, skipping poison-pill failed PDFs, and
+    /// falling back to polite single-page-at-a-time PDFium extraction with strict handle disposal.
+    /// </summary>
+    public string[]? GetOrExtractPdfPageTexts(
+        PdfPlacement pdf,
+        Func<bool>? shouldStop = null,
+        Func<string, string?>? customEmbeddedResolver = null,
+        bool highPriority = false,
+        Action<int, int, string>? onPageExtracted = null)
+    {
+        string cacheKey = SearchIndexStore.BuildPdfCacheKey(pdf);
+        if (!string.IsNullOrWhiteSpace(cacheKey))
+        {
+            if (_indexStore?.IsFailedPdf(cacheKey) == true) return null;
+            var cached = TryGetCachedPageTexts(cacheKey);
+            if (cached != null) return cached;
+        }
+
+        if (shouldStop?.Invoke() == true) return null;
+
+        string? diskPath = ResolvePdfDiskPath(pdf, customEmbeddedResolver);
+        if (string.IsNullOrWhiteSpace(diskPath)) return null;
+
+        if (string.IsNullOrWhiteSpace(cacheKey))
+        {
+            cacheKey = SearchIndexStore.BuildPdfCacheKey(pdf, diskPath);
+            if (!string.IsNullOrWhiteSpace(cacheKey))
+            {
+                if (_indexStore?.IsFailedPdf(cacheKey) == true) return null;
+                var cached = TryGetCachedPageTexts(cacheKey);
+                if (cached != null) return cached;
+            }
+        }
+
+        string storeKey = !string.IsNullOrWhiteSpace(cacheKey) ? cacheKey : diskPath;
+        if (_indexStore?.IsFailedPdf(storeKey) == true) return null;
+
+        var extracted = ExtractPdfPagesToStore(storeKey, diskPath, shouldStop, highPriority, onPageExtracted);
+        if (extracted != null)
+        {
+            CachePlainTextInRam(storeKey, extracted);
+        }
+        return extracted;
+    }
+
+    /// <summary>
+    /// Extracts text page-by-page from a PDF on disk into <see cref="SearchIndexStore"/> with full
+    /// crash/bounds/poison-pill safety, cooperative yielding between every single page, and strict
+    /// <c>finally</c> disposal of every PDFium handle.
+    /// </summary>
+    public string[]? ExtractPdfPagesToStore(
+        string pdfCacheKey,
+        string diskPath,
+        Func<bool>? shouldStop = null,
+        bool highPriority = false,
+        Action<int, int, string>? onPageExtracted = null)
+    {
+        if (string.IsNullOrWhiteSpace(diskPath) || !File.Exists(diskPath)) return null;
+        if (_indexStore?.IsFailedPdf(pdfCacheKey) == true) return null;
+
+        // Pre-validate file size & %PDF- header before calling native pdfium.dll
+        if (!IsValidPdfFileHeader(diskPath, out string headerErr))
+        {
+            _indexStore?.RecordFailedPdf(pdfCacheKey, headerErr);
+            return null;
+        }
+
+        EnsureInitialized();
+        nint doc = 0;
+        int pageCount;
+
+        using (var lease = highPriority ? PdfiumGate.AcquireHighPriority() : PdfiumGate.AcquireBackground(shouldStop))
+        {
+            if (!lease.Acquired) return null;
+            doc = Native.FPDF_LoadDocument(diskPath, null);
+            if (doc == 0)
+            {
+                uint err = Native.FPDF_GetLastError();
+                _indexStore?.RecordFailedPdf(pdfCacheKey, MapPdfiumErrorCode(err));
+                return null;
+            }
+
+            pageCount = Native.FPDF_GetPageCount(doc);
+            if (pageCount <= 0 || pageCount > MaxSupportedPdfPages)
+            {
+                Native.FPDF_CloseDocument(doc);
+                _indexStore?.RecordFailedPdf(pdfCacheKey, pageCount <= 0 ? "ZERO_PAGES" : "PAGE_COUNT_OUT_OF_RANGE");
+                return null;
+            }
+        }
+
+        try
+        {
+            var texts = new string[pageCount];
+            for (int i = 0; i < pageCount; i++)
+            {
+                if (shouldStop?.Invoke() == true) return null;
+
+                // Cooperative yield between every PDF page during Phase 2 so UI rendering & scrolling stay smooth
+                if (!highPriority)
+                {
+                    if (PdfiumGate.HasHighPriorityWaiters) Thread.Sleep(2);
+                    else if ((i & 1) == 0) Thread.Sleep(0);
+                }
+
+                string pageText = string.Empty;
+                using (var lease = highPriority ? PdfiumGate.AcquireHighPriority() : PdfiumGate.AcquireBackground(shouldStop))
+                {
+                    if (!lease.Acquired) return null;
+
+                    nint page = Native.FPDF_LoadPage(doc, i);
+                    if (page != 0)
+                    {
+                        try
+                        {
+                            nint textPage = Native.FPDFText_LoadPage(page);
+                            if (textPage != 0)
+                            {
+                                try
+                                {
+                                    int count = Native.FPDFText_CountChars(textPage);
+                                    if (count > 0 && count <= MaxSupportedCharsPerPage)
+                                    {
+                                        var buf = new char[count + 1];
+                                        int written = Native.FPDFText_GetText(textPage, 0, count, buf);
+                                        if (written > 1)
+                                        {
+                                            int len = Math.Clamp(written - 1, 0, count);
+                                            pageText = new string(buf, 0, len);
+                                        }
+                                    }
+                                }
+                                finally
+                                {
+                                    Native.FPDFText_ClosePage(textPage);
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            Native.FPDF_ClosePage(page);
+                        }
+                    }
+                }
+
+                texts[i] = pageText;
+                _indexStore?.SavePdfPageText(pdfCacheKey, i, pageCount, pageText);
+                onPageExtracted?.Invoke(i, pageCount, pageText);
+            }
+
+            return texts;
+        }
+        finally
+        {
+            using var closeLease = PdfiumGate.AcquireHighPriority();
+            if (doc != 0)
+            {
+                Native.FPDF_CloseDocument(doc);
+            }
+        }
+    }
+
+    private static bool IsValidPdfFileHeader(string diskPath, out string errorCode)
+    {
+        errorCode = string.Empty;
+        try
+        {
+            var fi = new FileInfo(diskPath);
+            if (!fi.Exists)
+            {
+                errorCode = "FILE_NOT_FOUND";
+                return false;
+            }
+            if (fi.Length < 8)
+            {
+                errorCode = "EMPTY_OR_TRUNCATED_PDF";
+                return false;
+            }
+
+            Span<byte> probe = stackalloc byte[1024];
+            using var fs = new FileStream(diskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            int read = fs.Read(probe);
+            if (read < 5)
+            {
+                errorCode = "EMPTY_OR_TRUNCATED_PDF";
+                return false;
+            }
+
+            // PDF spec allows %PDF- anywhere within the first 1024 bytes
+            ReadOnlySpan<byte> magic = "%PDF-"u8;
+            if (probe[..read].IndexOf(magic) < 0)
+            {
+                errorCode = "INVALID_PDF_HEADER";
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            errorCode = $"IO_ERROR:{ex.GetType().Name}";
+            return false;
+        }
+    }
+
+    private static string MapPdfiumErrorCode(uint err) => err switch
+    {
+        2 => "FPDF_ERR_FILE",
+        3 => "FPDF_ERR_FORMAT",
+        4 => "FPDF_ERR_PASSWORD",
+        5 => "FPDF_ERR_SECURITY",
+        6 => "FPDF_ERR_PAGE",
+        _ => $"FPDF_ERR_{err}"
+    };
+
+    private void CachePlainTextInRam(string key, string[] texts)
+    {
+        lock (_plainTextCacheLock)
+        {
+            if (_documentPlainTextCache.ContainsKey(key))
+            {
+                _documentPlainTextCache[key] = texts;
+                return;
+            }
+
+            _documentPlainTextCache[key] = texts;
+            _plainTextLru.AddFirst(key);
+            while (_plainTextLru.Count > MaxCachedPlainTextDocs && _plainTextLru.Last != null)
+            {
+                string oldest = _plainTextLru.Last.Value;
+                _plainTextLru.RemoveLast();
+                _documentPlainTextCache.Remove(oldest);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Searches all PDF placements on a single PageDocument and returns exact world-space highlight rectangles.
+    /// When <paramref name="candidatePageIndices"/> is supplied (from FTS5 <c>chunk_ref</c>), ONLY opens and
+    /// computes character highlight boxes for those matching PDF pages instead of scanning from page 0!
+    /// </summary>
+    public List<PdfSearchMatch> SearchDocumentPdfs(
+        PageDocument doc,
+        string query,
+        CancellationToken ct = default,
+        Func<bool>? shouldStop = null,
+        Func<string, string?>? customEmbeddedResolver = null,
+        IReadOnlyCollection<int>? candidatePageIndices = null)
     {
         var results = new List<PdfSearchMatch>();
         if (string.IsNullOrWhiteSpace(query) || doc.PdfPlacements.Count == 0)
@@ -352,73 +718,107 @@ public sealed class PdfTextService
         }
 
         string trimmed = query.Trim();
+        const int MaxMatchesPerDocument = 400;
+        bool IsStopped() => ct.IsCancellationRequested || shouldStop?.Invoke() == true;
 
         foreach (var pdf in doc.PdfPlacements)
         {
-            ct.ThrowIfCancellationRequested();
-            string? diskPath = ResolvePdfDiskPath(pdf);
-            if (string.IsNullOrWhiteSpace(diskPath)) continue;
+            if (results.Count >= MaxMatchesPerDocument || IsStopped()) break;
 
-            var pageTexts = GetOrExtractAllPageTexts(diskPath, ct);
+            // Targeted fast-path: if FTS already told us the exact matching PDF page indices, skip full-doc text scan!
+            if (candidatePageIndices != null && candidatePageIndices.Count > 0 && doc.PdfPlacements.Count == 1)
+            {
+                string? targetedDiskPath = ResolvePdfDiskPath(pdf, customEmbeddedResolver);
+                if (!string.IsNullOrWhiteSpace(targetedDiskPath))
+                {
+                    foreach (int pageIdx in candidatePageIndices)
+                    {
+                        if (results.Count >= MaxMatchesPerDocument || IsStopped()) break;
+                        if (pageIdx < 0 || pageIdx >= pdf.Pages.Count) continue;
+
+                        ExtractMatchesFromSinglePdfPage(pdf, targetedDiskPath, pageIdx, trimmed, MaxMatchesPerDocument, results);
+                    }
+                    continue;
+                }
+            }
+
+            var pageTexts = GetOrExtractPdfPageTexts(pdf, IsStopped, customEmbeddedResolver, highPriority: true);
             if (pageTexts == null || pageTexts.Length == 0) continue;
 
+            string? diskPath = null;
             int pageCount = Math.Min(pageTexts.Length, pdf.Pages.Count);
             for (int pageIdx = 0; pageIdx < pageCount; pageIdx++)
             {
-                ct.ThrowIfCancellationRequested();
+                if (results.Count >= MaxMatchesPerDocument || IsStopped()) break;
                 string pageText = pageTexts[pageIdx];
                 if (string.IsNullOrEmpty(pageText)) continue;
 
-                int firstHit = pageText.IndexOf(trimmed, StringComparison.OrdinalIgnoreCase);
-                if (firstHit < 0) continue;
+                if (pageText.AsSpan().IndexOf(trimmed.AsSpan(), StringComparison.OrdinalIgnoreCase) < 0) continue;
 
-                var layout = GetPageTextLayout(diskPath, pageIdx);
-                if (layout == null || layout.CharCount == 0) continue;
+                diskPath ??= ResolvePdfDiskPath(pdf, customEmbeddedResolver);
+                if (string.IsNullOrWhiteSpace(diskPath)) break;
 
-                var pageWorldRect = pdf.GetPageWorldRect(pageIdx);
-                int searchPos = 0;
-                while (searchPos < layout.Text.Length)
-                {
-                    int idx = layout.Text.IndexOf(trimmed, searchPos, StringComparison.OrdinalIgnoreCase);
-                    if (idx < 0) break;
-
-                    int endIdx = idx + trimmed.Length - 1;
-                    var normRects = layout.BuildSelectionRects(idx, endIdx);
-                    if (normRects.Count > 0)
-                    {
-                        var worldRects = new List<WorldRect>(normRects.Count);
-                        double minL = double.PositiveInfinity, minT = double.PositiveInfinity;
-                        double maxR = double.NegativeInfinity, maxB = double.NegativeInfinity;
-                        foreach (var nr in normRects)
-                        {
-                            var wr = nr.ToWorldRect(pageWorldRect);
-                            worldRects.Add(wr);
-                            if (wr.Left < minL) minL = wr.Left;
-                            if (wr.Top < minT) minT = wr.Top;
-                            if (wr.Right > maxR) maxR = wr.Right;
-                            if (wr.Bottom > maxB) maxB = wr.Bottom;
-                        }
-
-                        results.Add(new PdfSearchMatch(
-                            pdf.Id,
-                            pageIdx,
-                            idx,
-                            trimmed.Length,
-                            worldRects,
-                            new WorldRect(minL, minT, maxR, maxB)));
-                    }
-
-                    searchPos = idx + Math.Max(1, trimmed.Length);
-                }
+                ExtractMatchesFromSinglePdfPage(pdf, diskPath, pageIdx, trimmed, MaxMatchesPerDocument, results);
             }
         }
 
         return results;
     }
 
+    private void ExtractMatchesFromSinglePdfPage(
+        PdfPlacement pdf,
+        string diskPath,
+        int pageIdx,
+        string trimmed,
+        int maxMatches,
+        List<PdfSearchMatch> results)
+    {
+        var layout = GetPageTextLayout(diskPath, pageIdx);
+        if (layout == null || layout.CharCount == 0) return;
+
+        var pageWorldRect = pdf.GetPageWorldRect(pageIdx);
+        ReadOnlySpan<char> textSpan = layout.Text.AsSpan();
+        ReadOnlySpan<char> querySpan = trimmed.AsSpan();
+        int searchPos = 0;
+
+        while (searchPos < textSpan.Length && results.Count < maxMatches)
+        {
+            int rel = textSpan.Slice(searchPos).IndexOf(querySpan, StringComparison.OrdinalIgnoreCase);
+            if (rel < 0) break;
+            int idx = searchPos + rel;
+
+            int endIdx = idx + trimmed.Length - 1;
+            var normRects = layout.BuildSelectionRects(idx, endIdx);
+            if (normRects.Count > 0)
+            {
+                var worldRects = new List<WorldRect>(normRects.Count);
+                double minL = double.PositiveInfinity, minT = double.PositiveInfinity;
+                double maxR = double.NegativeInfinity, maxB = double.NegativeInfinity;
+                foreach (var nr in normRects)
+                {
+                    var wr = nr.ToWorldRect(pageWorldRect);
+                    worldRects.Add(wr);
+                    if (wr.Left < minL) minL = wr.Left;
+                    if (wr.Top < minT) minT = wr.Top;
+                    if (wr.Right > maxR) maxR = wr.Right;
+                    if (wr.Bottom > maxB) maxB = wr.Bottom;
+                }
+
+                results.Add(new PdfSearchMatch(
+                    pdf.Id,
+                    pageIdx,
+                    idx,
+                    trimmed.Length,
+                    worldRects,
+                    new WorldRect(minL, minT, maxR, maxB)));
+            }
+
+            searchPos = idx + Math.Max(1, trimmed.Length);
+        }
+    }
+
     /// <summary>
     /// Counts how many text matches exist in a PageDocument's PDFs (and TextNotes) without building char boxes.
-    /// Used for fast cross-page sidebar search across an entire notebook.
     /// </summary>
     public int CountDocumentMatches(PageDocument doc, string query, CancellationToken ct = default)
     {
@@ -430,17 +830,14 @@ public sealed class PdfTextService
         {
             if (!string.IsNullOrEmpty(note.Text))
             {
-                total += CountOccurrences(note.Text, trimmed);
+                total += InkSearchHelpers.CountOccurrences(note.Text, trimmed);
             }
         }
 
         foreach (var pdf in doc.PdfPlacements)
         {
             ct.ThrowIfCancellationRequested();
-            string? diskPath = ResolvePdfDiskPath(pdf);
-            if (string.IsNullOrWhiteSpace(diskPath)) continue;
-
-            var pageTexts = GetOrExtractAllPageTexts(diskPath, ct);
+            var pageTexts = GetOrExtractPdfPageTexts(pdf, () => ct.IsCancellationRequested);
             if (pageTexts == null) continue;
 
             for (int i = 0; i < pageTexts.Length; i++)
@@ -448,7 +845,7 @@ public sealed class PdfTextService
                 ct.ThrowIfCancellationRequested();
                 if (!string.IsNullOrEmpty(pageTexts[i]))
                 {
-                    total += CountOccurrences(pageTexts[i], trimmed);
+                    total += InkSearchHelpers.CountOccurrences(pageTexts[i], trimmed);
                 }
             }
         }
@@ -456,180 +853,85 @@ public sealed class PdfTextService
         return total;
     }
 
-    private static int CountOccurrences(string haystack, string needle)
-    {
-        int count = 0;
-        int pos = 0;
-        while ((pos = haystack.IndexOf(needle, pos, StringComparison.OrdinalIgnoreCase)) >= 0)
-        {
-            count++;
-            pos += Math.Max(1, needle.Length);
-        }
-        return count;
-    }
-
-    private string[]? GetOrExtractAllPageTexts(string diskPath, CancellationToken ct)
-    {
-        if (_documentPlainTextCache.TryGetValue(diskPath, out var cached))
-        {
-            return cached;
-        }
-
-        EnsureInitialized();
-        nint doc = 0;
-        int pageCount;
-        lock (PdfiumGate.SyncRoot)
-        {
-            doc = Native.FPDF_LoadDocument(diskPath, null);
-            if (doc == 0) return null;
-            pageCount = Native.FPDF_GetPageCount(doc);
-        }
-
-        try
-        {
-            var texts = new string[Math.Max(0, pageCount)];
-            for (int i = 0; i < pageCount; i++)
-            {
-                ct.ThrowIfCancellationRequested();
-                lock (PdfiumGate.SyncRoot)
-                {
-                    nint page = Native.FPDF_LoadPage(doc, i);
-                    if (page == 0)
-                    {
-                        texts[i] = string.Empty;
-                        continue;
-                    }
-
-                    try
-                    {
-                        nint textPage = Native.FPDFText_LoadPage(page);
-                        if (textPage == 0)
-                        {
-                            texts[i] = string.Empty;
-                            continue;
-                        }
-
-                        try
-                        {
-                            int count = Native.FPDFText_CountChars(textPage);
-                            if (count <= 0)
-                            {
-                                texts[i] = string.Empty;
-                            }
-                            else
-                            {
-                                var buf = new char[count + 1];
-                                int written = Native.FPDFText_GetText(textPage, 0, count, buf);
-                                int len = Math.Clamp(written - 1, 0, count);
-                                texts[i] = new string(buf, 0, len);
-                            }
-                        }
-                        finally
-                        {
-                            Native.FPDFText_ClosePage(textPage);
-                        }
-                    }
-                    finally
-                    {
-                        Native.FPDF_ClosePage(page);
-                    }
-                }
-            }
-
-            _documentPlainTextCache[diskPath] = texts;
-            return texts;
-        }
-        finally
-        {
-            lock (PdfiumGate.SyncRoot)
-            {
-                if (doc != 0) Native.FPDF_CloseDocument(doc);
-            }
-        }
-    }
-
     private static PdfPageTextLayout? ExtractPageTextLayoutFromPdfium(string diskPath, int pageIndex)
     {
         EnsureInitialized();
 
-        lock (PdfiumGate.SyncRoot)
+        using var lease = PdfiumGate.AcquireHighPriority();
+        nint doc = Native.FPDF_LoadDocument(diskPath, null);
+        if (doc == 0) return null;
+
+        try
         {
-            nint doc = Native.FPDF_LoadDocument(diskPath, null);
-            if (doc == 0) return null;
+            int pageCount = Native.FPDF_GetPageCount(doc);
+            if (pageCount <= 0 || pageIndex < 0 || pageIndex >= pageCount) return null;
+
+            nint page = Native.FPDF_LoadPage(doc, pageIndex);
+            if (page == 0) return null;
 
             try
             {
-                int pageCount = Native.FPDF_GetPageCount(doc);
-                if (pageIndex < 0 || pageIndex >= pageCount) return null;
-
-                nint page = Native.FPDF_LoadPage(doc, pageIndex);
-                if (page == 0) return null;
+                nint textPage = Native.FPDFText_LoadPage(page);
+                if (textPage == 0) return null;
 
                 try
                 {
-                    nint textPage = Native.FPDFText_LoadPage(page);
-                    if (textPage == 0) return null;
-
-                    try
+                    int count = Native.FPDFText_CountChars(textPage);
+                    if (count <= 0 || count > MaxSupportedCharsPerPage)
                     {
-                        int count = Native.FPDFText_CountChars(textPage);
-                        if (count <= 0)
+                        return new PdfPageTextLayout { Text = string.Empty, CharBoxes = [] };
+                    }
+
+                    var chars = new char[count];
+                    var boxes = new NormalizedRect[count];
+                    for (int i = 0; i < count; i++)
+                    {
+                        uint cp = Native.FPDFText_GetUnicode(textPage, i);
+                        char ch = cp is > 0 and <= 0xFFFF ? (char)cp : ' ';
+                        chars[i] = ch;
+
+                        if (char.IsControl(ch))
                         {
-                            return new PdfPageTextLayout { Text = string.Empty, CharBoxes = [] };
+                            boxes[i] = default;
+                            continue;
                         }
 
-                        var chars = new char[count];
-                        var boxes = new NormalizedRect[count];
-                        for (int i = 0; i < count; i++)
+                        if (Native.FPDFText_GetCharBox(textPage, i, out double left, out double right, out double bottom, out double top) != 0)
                         {
-                            uint cp = Native.FPDFText_GetUnicode(textPage, i);
-                            char ch = cp is > 0 and <= 0xFFFF ? (char)cp : ' ';
-                            chars[i] = ch;
+                            Native.FPDF_PageToDevice(page, 0, 0, NormScale, NormScale, 0, left, top, out int devL, out int devT);
+                            Native.FPDF_PageToDevice(page, 0, 0, NormScale, NormScale, 0, right, bottom, out int devR, out int devB);
 
-                            if (char.IsControl(ch))
+                            double nl = Math.Clamp(Math.Min(devL, devR) / (double)NormScale, 0.0, 1.0);
+                            double nr = Math.Clamp(Math.Max(devL, devR) / (double)NormScale, 0.0, 1.0);
+                            double nt = Math.Clamp(Math.Min(devT, devB) / (double)NormScale, 0.0, 1.0);
+                            double nb = Math.Clamp(Math.Max(devT, devB) / (double)NormScale, 0.0, 1.0);
+
+                            if (nr > nl && nb > nt)
                             {
-                                boxes[i] = default;
-                                continue;
-                            }
-
-                            if (Native.FPDFText_GetCharBox(textPage, i, out double left, out double right, out double bottom, out double top) != 0)
-                            {
-                                // Map PDF page coordinates -> normalized [0..1] device coordinates (handles CropBox & rotation!)
-                                Native.FPDF_PageToDevice(page, 0, 0, NormScale, NormScale, 0, left, top, out int devL, out int devT);
-                                Native.FPDF_PageToDevice(page, 0, 0, NormScale, NormScale, 0, right, bottom, out int devR, out int devB);
-
-                                double nl = Math.Clamp(Math.Min(devL, devR) / (double)NormScale, 0.0, 1.0);
-                                double nr = Math.Clamp(Math.Max(devL, devR) / (double)NormScale, 0.0, 1.0);
-                                double nt = Math.Clamp(Math.Min(devT, devB) / (double)NormScale, 0.0, 1.0);
-                                double nb = Math.Clamp(Math.Max(devT, devB) / (double)NormScale, 0.0, 1.0);
-
-                                if (nr > nl && nb > nt)
-                                {
-                                    boxes[i] = new NormalizedRect(nl, nt, nr, nb);
-                                }
+                                boxes[i] = new NormalizedRect(nl, nt, nr, nb);
                             }
                         }
+                    }
 
-                        return new PdfPageTextLayout
-                        {
-                            Text = new string(chars),
-                            CharBoxes = boxes
-                        };
-                    }
-                    finally
+                    return new PdfPageTextLayout
                     {
-                        Native.FPDFText_ClosePage(textPage);
-                    }
+                        Text = new string(chars),
+                        CharBoxes = boxes
+                    };
                 }
                 finally
                 {
-                    Native.FPDF_ClosePage(page);
+                    Native.FPDFText_ClosePage(textPage);
                 }
             }
             finally
             {
-                Native.FPDF_CloseDocument(doc);
+                Native.FPDF_ClosePage(page);
             }
+        }
+        finally
+        {
+            Native.FPDF_CloseDocument(doc);
         }
     }
 
@@ -640,7 +942,7 @@ public sealed class PdfTextService
         private const string DllName = "pdfium.dll";
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern void FPDF_InitLibrary();
+        public static extern uint FPDF_GetLastError();
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         public static extern nint FPDF_LoadDocument(

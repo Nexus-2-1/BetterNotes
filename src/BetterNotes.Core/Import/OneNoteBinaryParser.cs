@@ -58,6 +58,7 @@ public static class OneNoteBinaryParser
     private const uint JcidIdxImageNode = 0x0011;
     private const uint JcidIdxInkContainer = 0x0014;
     private const uint JcidIdxTitleNode = 0x002C;
+    private const uint JcidIdxPageMetaData = 0x0030;
     private const uint JcidIdxEmbeddedFileNode = 0x0035;
     private const uint JcidIdxPageManifestNode = 0x0037;
     private const uint JcidIdxInkDataNode = 0x003B;
@@ -78,7 +79,11 @@ public static class OneNoteBinaryParser
     private const uint PropTextExtendedAscii = 0x1C003498;
     private const uint PropContentChildNodes = 0x24001C1F;
     private const uint PropElementChildNodes = 0x24001C20;
+    private const uint PropNotebookManagementEntityGuid = 0x1C001C30;
     private const uint PropPageTitleNodes = 0x24001D5F;
+    private const uint PropChildGraphSpaceNodes = 0x2C001D63;
+    private const uint PropIsDeletedGraphSpaceContent = 0x08001D7B;
+    private const uint PropMetaDataAboveGraphSpace = 0x24003442;
     private const uint PropPictureContainer = 0x20001C3F;
     private const uint PropPrintoutSourceRef = 0x200035C1;
     private const uint PropEmbeddedFileContainer = 0x20001D9B;
@@ -190,13 +195,34 @@ public static class OneNoteBinaryParser
                 EngineUsed = "Offline Binary Parser"
             };
 
-            var tocColors = ExtractSectionColorsFromOneToc2(tempDir);
+            var (tocOrder, tocColors) = ExtractSectionMetadataFromOneToc2(tempDir);
+
+            // Order sections according to OneNote's .onetoc2 tab order (instead of alphabetical filename order)
+            if (tocOrder.Count > 0)
+            {
+                var orderMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < tocOrder.Count; i++)
+                {
+                    orderMap.TryAdd(tocOrder[i], i);
+                }
+                extractedOneFiles = extractedOneFiles
+                    .OrderBy(p => orderMap.TryGetValue(Path.GetFileName(p), out int idx) ? idx : int.MaxValue)
+                    .ThenBy(p => Path.GetRelativePath(tempDir, p), StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
 
             foreach (var oneFile in extractedOneFiles)
             {
                 try
                 {
-                    var sec = ParseOneSectionBytes(File.ReadAllBytes(oneFile), Path.GetFileNameWithoutExtension(oneFile));
+                    string relDir = Path.GetDirectoryName(Path.GetRelativePath(tempDir, oneFile)) ?? string.Empty;
+                    string baseName = Path.GetFileNameWithoutExtension(oneFile);
+                    // Preserve OneNote Section Group subfolder hierarchy in the section name when present
+                    string sectionName = string.IsNullOrWhiteSpace(relDir) || relDir == "."
+                        ? baseName
+                        : $"{relDir.Replace('\\', '/').Trim('/')} / {baseName}";
+
+                    var sec = ParseOneSectionBytes(File.ReadAllBytes(oneFile), sectionName);
                     if (string.IsNullOrWhiteSpace(sec.ColorHex) &&
                         tocColors.TryGetValue(Path.GetFileName(oneFile), out var tocColor))
                     {
@@ -326,12 +352,16 @@ public static class OneNoteBinaryParser
         return null;
     }
 
-    private static Dictionary<string, string> ExtractSectionColorsFromOneToc2(string extractedDir)
+    private static (List<string> OrderedFileNames, Dictionary<string, string> ColorsByFileName) ExtractSectionMetadataFromOneToc2(string extractedDir)
     {
+        var orderedNames = new List<string>();
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var colors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            var tocFiles = Directory.GetFiles(extractedDir, "*.onetoc2", SearchOption.AllDirectories);
+            var tocFiles = Directory.GetFiles(extractedDir, "*.onetoc2", SearchOption.AllDirectories)
+                .OrderBy(p => p.Length) // Prefer root Open Notebook.onetoc2 first
+                .ToList();
             foreach (string tocFile in tocFiles)
             {
                 byte[] data = File.ReadAllBytes(tocFile);
@@ -363,6 +393,11 @@ public static class OneNoteBinaryParser
                     string fileName = Encoding.Unicode.GetString(data, start, nameByteLen).Trim();
                     if (!fileName.EndsWith(".one", StringComparison.OrdinalIgnoreCase)) continue;
 
+                    if (seenNames.Add(fileName))
+                    {
+                        orderedNames.Add(fileName);
+                    }
+
                     uint colorRef = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(i + suffix.Length, 4));
                     string? hex = ColorRefToHex(colorRef);
                     if (hex != null)
@@ -373,16 +408,17 @@ public static class OneNoteBinaryParser
             }
         }
         catch { }
-        return colors;
+        return (orderedNames, colors);
     }
 
     private static string? ColorRefToHex(uint colorRef)
     {
-        if (colorRef == 0 || colorRef == 0xFFFFFFFFu || colorRef == 0xFF000000u) return null;
+        // Standard Win32 COLORREF is 0x00BBGGRR (high byte must be 0x00; 0xFF000000 = automatic/none)
+        if (colorRef == 0 || (colorRef & 0xFF000000u) != 0) return null;
         byte r = (byte)(colorRef & 0xFFu);
         byte g = (byte)((colorRef >> 8) & 0xFFu);
         byte b = (byte)((colorRef >> 16) & 0xFFu);
-        return $"#{r:X2}{g:X2}{b:X2}";
+        return OneNoteImportWriter.NormalizeImportedSectionColor($"#{r:X2}{g:X2}{b:X2}");
     }
 
     private static bool HasValidListMagic(byte[] data, ulong offset)
@@ -423,6 +459,7 @@ public static class OneNoteBinaryParser
     private sealed class StoredObject
     {
         public ExGuid Oid { get; init; }
+        public ExGuid ObjectSpaceId { get; init; }
         public uint Jcid { get; init; }
         public ulong DataStp { get; init; }
         public uint DataCb { get; init; }
@@ -436,6 +473,7 @@ public static class OneNoteBinaryParser
         public ulong IntVal { get; init; }
         public byte[]? Bytes { get; init; }
         public List<ExGuid>? ObjectIds { get; init; }
+        public List<ExGuid>? ObjectSpaceIds { get; init; }
     }
 
     private sealed class RevisionStoreContext
@@ -446,6 +484,7 @@ public static class OneNoteBinaryParser
         public readonly Dictionary<ExGuid, (Guid BlobGuid, string Extension)> FileDataRefs = new();
         private readonly HashSet<ulong> _visitedFragments = [];
         private Dictionary<uint, Guid> _globalGuidTable = new();
+        private ExGuid _currentObjectSpaceId = ExGuid.Zero;
 
         public RevisionStoreContext(byte[] data)
         {
@@ -529,6 +568,32 @@ public static class OneNoteBinaryParser
             switch (fileNodeId)
             {
                 case FndObjectSpaceManifestListReference:
+                    if (refStp > 0 && refCb >= 36)
+                    {
+                        var savedTable = _globalGuidTable;
+                        var savedOsid = _currentObjectSpaceId;
+                        if (cur + 20 <= end)
+                        {
+                            _currentObjectSpaceId = ReadExGuid(cur);
+                        }
+                        WalkFileNodeList(refStp, refCb);
+                        _currentObjectSpaceId = savedOsid;
+                        _globalGuidTable = savedTable;
+                    }
+                    break;
+
+                case FndObjectSpaceManifestListStart:
+                case FndRevisionManifestListStart:
+                    if (cur + 20 <= end)
+                    {
+                        var osid = ReadExGuid(cur);
+                        if (!osid.IsZero)
+                        {
+                            _currentObjectSpaceId = osid;
+                        }
+                    }
+                    break;
+
                 case FndRevisionManifestListReference:
                 case FndObjectGroupListReference:
                 case FndFileDataStoreListReference:
@@ -583,6 +648,7 @@ public static class OneNoteBinaryParser
                         var obj = new StoredObject
                         {
                             Oid = oid,
+                            ObjectSpaceId = _currentObjectSpaceId,
                             Jcid = jcid,
                             DataStp = refStp,
                             DataCb = refCb
@@ -660,9 +726,10 @@ public static class OneNoteBinaryParser
             //   Bit 31 (0x80000000): OsidStreamNotPresent (if 1, neither OSIDs nor ContextIDs exist)
             //   Bit 30 (0x40000000): ExtendedStreamsPresent (if 1 and OsidStreamNotPresent==0, ContextIDs follows OSIDs)
             var oidRefs = ReadCompactIdStream(ref pos, end, out bool osidNotPresent, out bool extendedStreamsPresent);
+            List<ExGuid> osidRefs = [];
             if (!osidNotPresent && pos < end)
             {
-                _ = ReadCompactIdStream(ref pos, end, out _, out _);
+                osidRefs = ReadCompactIdStream(ref pos, end, out _, out _);
                 if (extendedStreamsPresent && pos < end)
                 {
                     _ = ReadCompactIdStream(ref pos, end, out _, out _);
@@ -682,6 +749,7 @@ public static class OneNoteBinaryParser
             }
 
             int oidCursor = 0;
+            int osidCursor = 0;
             for (int i = 0; i < cProperties; i++)
             {
                 uint pid = propIds[i];
@@ -744,9 +812,24 @@ public static class OneNoteBinaryParser
                         obj.Properties[pid] = new PropValue { Type = type, ObjectIds = refs };
                         break;
                     case 0x0A: // Single ObjectSpaceID
+                        if (osidCursor < osidRefs.Count)
+                        {
+                            obj.Properties[pid] = new PropValue { Type = type, ObjectSpaceIds = [osidRefs[osidCursor++]] };
+                        }
+                        break;
                     case 0x0C: // Single ContextID
                         break;
                     case 0x0B: // Array of OSIDs
+                        if (pos + 4 > end) return;
+                        int osidCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(Data.AsSpan(pos, 4));
+                        pos += 4;
+                        var osidList = new List<ExGuid>(Math.Max(0, osidCount));
+                        for (int k = 0; k < osidCount && osidCursor < osidRefs.Count; k++)
+                        {
+                            osidList.Add(osidRefs[osidCursor++]);
+                        }
+                        obj.Properties[pid] = new PropValue { Type = type, ObjectSpaceIds = osidList };
+                        break;
                     case 0x0D: // Array of ContextIDs
                         if (pos + 4 > end) return;
                         pos += 4;
@@ -780,6 +863,13 @@ public static class OneNoteBinaryParser
                 pos += 4;
             }
             return list;
+        }
+
+        private ExGuid ReadExGuid(int offset)
+        {
+            var g = ReadGuid(Data, offset);
+            uint n = BinaryPrimitives.ReadUInt32LittleEndian(Data.AsSpan(offset + 16, 4));
+            return new ExGuid(g, n);
         }
 
         private ExGuid ReadCompactId(int offset)
@@ -879,8 +969,11 @@ public static class OneNoteBinaryParser
 
     private static List<OneNoteImportedPage> BuildPagesFromStore(RevisionStoreContext store)
     {
-        // Prefer PageNodes reachable from PageManifestNode (latest live pages), else all PageNodes
-        var orderedPageOids = new List<ExGuid>();
+        // Map each Page ObjectSpace (OSID) -> its live PageNode (preferring the PageNode referenced by PageManifestNode)
+        var pageNodeByOsid = new Dictionary<ExGuid, StoredObject>();
+        var pageNodeByOsidGuid = new Dictionary<Guid, StoredObject>();
+        var manifestPageOids = new List<ExGuid>();
+
         foreach (var obj in store.Objects.Values)
         {
             if ((obj.Jcid & 0xFFFFu) == JcidIdxPageManifestNode)
@@ -889,29 +982,148 @@ public static class OneNoteBinaryParser
                 {
                     foreach (var oid in chProp.ObjectIds)
                     {
-                        if (!orderedPageOids.Contains(oid) && store.Objects.TryGetValue(oid, out var target) &&
+                        if (store.Objects.TryGetValue(oid, out var target) &&
                             (target.Jcid & 0xFFFFu) == JcidIdxPageNode)
                         {
-                            orderedPageOids.Add(oid);
+                            if (!manifestPageOids.Contains(oid)) manifestPageOids.Add(oid);
+                            var osid = !target.ObjectSpaceId.IsZero ? target.ObjectSpaceId : obj.ObjectSpaceId;
+                            if (!osid.IsZero)
+                            {
+                                pageNodeByOsid[osid] = target;
+                                pageNodeByOsidGuid[osid.Guid] = target;
+                            }
                         }
                     }
                 }
             }
         }
 
-        var pageNodes = orderedPageOids.Count > 0
-            ? orderedPageOids.Select(id => store.Objects[id]).ToList()
-            : store.Objects.Values.Where(o => (o.Jcid & 0xFFFFu) == JcidIdxPageNode).ToList();
+        foreach (var obj in store.Objects.Values)
+        {
+            if ((obj.Jcid & 0xFFFFu) == JcidIdxPageNode && !obj.ObjectSpaceId.IsZero)
+            {
+                pageNodeByOsid.TryAdd(obj.ObjectSpaceId, obj);
+                pageNodeByOsidGuid.TryAdd(obj.ObjectSpaceId.Guid, obj);
+            }
+        }
+
+        // Follow [MS-ONE] SectionNode -> PageSeriesNode -> (PropChildGraphSpaceNodes OSIDs + PropMetaDataAboveGraphSpace PageMetaData)
+        // This gives the EXACT OneNote page order AND pairs each page with its PageMetaData (where PageLevel & deleted flags live!).
+        var orderedPageSeries = new List<StoredObject>();
+        var seenSeries = new HashSet<ExGuid>();
+        foreach (var secObj in store.Objects.Values.Where(o => (o.Jcid & 0xFFFFu) == JcidIdxSectionNode))
+        {
+            if (secObj.Properties.TryGetValue(PropElementChildNodes, out var chProp) && chProp.ObjectIds != null)
+            {
+                foreach (var oid in chProp.ObjectIds)
+                {
+                    if (seenSeries.Add(oid) && store.Objects.TryGetValue(oid, out var ps) &&
+                        (ps.Jcid & 0xFFFFu) == JcidIdxPageSeriesNode)
+                    {
+                        orderedPageSeries.Add(ps);
+                    }
+                }
+            }
+        }
+        foreach (var ps in store.Objects.Values.Where(o => (o.Jcid & 0xFFFFu) == JcidIdxPageSeriesNode))
+        {
+            if (seenSeries.Add(ps.Oid)) orderedPageSeries.Add(ps);
+        }
+
+        var orderedPairs = new List<(StoredObject PageObj, StoredObject? MetaObj)>();
+        var addedPageOids = new HashSet<ExGuid>();
+
+        foreach (var ps in orderedPageSeries)
+        {
+            var childOsids = ps.Properties.TryGetValue(PropChildGraphSpaceNodes, out var osidProp)
+                ? osidProp.ObjectSpaceIds
+                : null;
+            var metaOids = ps.Properties.TryGetValue(PropMetaDataAboveGraphSpace, out var metaProp)
+                ? metaProp.ObjectIds
+                : null;
+
+            if (childOsids == null || childOsids.Count == 0) continue;
+
+            for (int i = 0; i < childOsids.Count; i++)
+            {
+                var osid = childOsids[i];
+                StoredObject? metaObj = null;
+                if (metaOids != null && i < metaOids.Count && store.Objects.TryGetValue(metaOids[i], out var mObj))
+                {
+                    metaObj = mObj;
+                }
+
+                // Skip pages that are in OneNote's deleted/recycle bin state
+                if (metaObj != null &&
+                    metaObj.Properties.TryGetValue(PropIsDeletedGraphSpaceContent, out var delProp) &&
+                    delProp.BoolVal)
+                {
+                    continue;
+                }
+
+                if (!pageNodeByOsid.TryGetValue(osid, out var pageObj) &&
+                    !pageNodeByOsidGuid.TryGetValue(osid.Guid, out pageObj))
+                {
+                    continue;
+                }
+
+                if (addedPageOids.Add(pageObj.Oid))
+                {
+                    orderedPairs.Add((pageObj, metaObj));
+                }
+            }
+        }
+
+        // Graceful fallback for partial/synthetic .one files without a PageSeriesNode
+        if (orderedPairs.Count == 0)
+        {
+            var fallbackNodes = manifestPageOids.Count > 0
+                ? manifestPageOids.Select(id => store.Objects[id]).ToList()
+                : store.Objects.Values.Where(o => (o.Jcid & 0xFFFFu) == JcidIdxPageNode).ToList();
+
+            foreach (var pageObj in fallbackNodes)
+            {
+                if (!addedPageOids.Add(pageObj.Oid)) continue;
+                var pageMetaObj = store.Objects.Values.FirstOrDefault(o =>
+                    (o.Jcid & 0xFFFFu) == JcidIdxPageMetaData && o.Oid.Guid == pageObj.Oid.Guid);
+                orderedPairs.Add((pageObj, pageMetaObj));
+            }
+        }
+
+        // Auto-detect whether PageLevel in this .one file is 0-based (standard Microsoft OneNote: omitted/0 = top-level, 1 = subpage, 2 = sub-subpage)
+        // or 1-based (1 = top-level, 2 = subpage, 3 = sub-subpage).
+        var rawLevels = new int[orderedPairs.Count];
+        bool anyExplicitZeroOrMissing = false;
+        int minPositiveLevel = int.MaxValue;
+        for (int i = 0; i < orderedPairs.Count; i++)
+        {
+            var (pageObj, pageMetaObj) = orderedPairs[i];
+            bool hasLvl =
+                (pageMetaObj != null && pageMetaObj.Properties.TryGetValue(PropPageLevel, out var lvlProp)) ||
+                pageObj.Properties.TryGetValue(PropPageLevel, out lvlProp) ||
+                pageObj.Properties.TryGetValue(PropPageLevelLegacy, out lvlProp);
+            if (!hasLvl || lvlProp!.IntVal == 0)
+            {
+                rawLevels[i] = 0;
+                anyExplicitZeroOrMissing = true;
+            }
+            else
+            {
+                int v = (int)lvlProp.IntVal;
+                rawLevels[i] = v;
+                if (v < minPositiveLevel) minPositiveLevel = v;
+            }
+        }
+        bool isOneBasedLevels = !anyExplicitZeroOrMissing && minPositiveLevel >= 1 && rawLevels.Length > 0 && rawLevels[0] >= 1;
 
         var result = new List<OneNoteImportedPage>();
         var usedBlobs = new HashSet<Guid>();
+        var levelStack = new List<(int Raw, int Normalized)>(4);
 
-        foreach (var pageObj in pageNodes)
+        for (int pIdx = 0; pIdx < orderedPairs.Count; pIdx++)
         {
+            var (pageObj, pageMetaObj) = orderedPairs[pIdx];
             var page = new OneNoteImportedPage();
-
-            var pageMetaObj = store.Objects.Values.FirstOrDefault(o =>
-                o.Jcid == 0x00020030u && o.Oid.Guid == pageObj.Oid.Guid);
 
             if (TryGetStringProp(pageObj, PropCachedTitleString, out var cachedTitle) && !string.IsNullOrWhiteSpace(cachedTitle))
             {
@@ -922,14 +1134,32 @@ public static class OneNoteBinaryParser
                 page.Title = CleanOneNoteText(metaTitle);
             }
 
-            if (pageObj.Properties.TryGetValue(PropPageLevel, out var lvlProp) ||
-                pageObj.Properties.TryGetValue(PropPageLevelLegacy, out lvlProp) ||
-                (pageMetaObj != null && pageMetaObj.Properties.TryGetValue(PropPageLevel, out lvlProp)))
+            int rawLvl = rawLevels[pIdx];
+            int unnormalizedIndent = isOneBasedLevels
+                ? Math.Max(0, rawLvl - 1)
+                : Math.Max(0, rawLvl);
+
+            // Use an ancestor outline stack so skipping a level in OneNote (e.g. [0, 2, 2, 2])
+            // normalizes cleanly to [0, 1, 1, 1] rather than nesting siblings under the first child!
+            int normalizedIndent;
+            if (result.Count == 0 || unnormalizedIndent == 0)
             {
-                // [MS-ONE] PageLevel (0x14001DFF) is 1-based (1 = top-level, 2 = subpage, 3 = sub-subpage)
-                int rawLvl = (int)lvlProp.IntVal;
-                page.IndentLevel = rawLvl > 0 ? Math.Clamp(rawLvl - 1, 0, 2) : 0;
+                levelStack.Clear();
+                normalizedIndent = 0;
+                levelStack.Add((unnormalizedIndent, 0));
             }
+            else
+            {
+                while (levelStack.Count > 0 && levelStack[^1].Raw >= unnormalizedIndent)
+                {
+                    levelStack.RemoveAt(levelStack.Count - 1);
+                }
+                normalizedIndent = levelStack.Count == 0
+                    ? 0
+                    : Math.Min(2, levelStack[^1].Normalized + 1);
+                levelStack.Add((unnormalizedIndent, normalizedIndent));
+            }
+            page.IndentLevel = normalizedIndent;
 
             if (pageObj.Properties.TryGetValue(PropCreationTimeStamp, out var tsProp) && tsProp.IntVal > 0)
             {

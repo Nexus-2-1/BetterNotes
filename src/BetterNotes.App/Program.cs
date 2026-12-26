@@ -1,5 +1,8 @@
+using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Threading;
 
 namespace BetterNotes.App;
 
@@ -10,9 +13,86 @@ public static class Program
         "BetterNotes",
         "crash.log");
 
+    // Keep native callback delegate rooted for the lifetime of the process so GC never collects it
+    private static UnhandledExceptionFilterDelegate? _nativeExceptionFilter;
+    private static volatile string _lastBreadcrumb = "Startup";
+    private static long _lastUiHeartbeatTicks;
+    private static volatile bool _hangWatchdogStop;
+    private static bool _hangLoggedForCurrentStall;
+
+    internal static void SetBreadcrumb(string action)
+    {
+        _lastBreadcrumb = $"{DateTime.Now:HH:mm:ss.fff} {action}";
+    }
+
+    internal static void StartUiHangWatchdog(Dispatcher uiDispatcher)
+    {
+        _lastUiHeartbeatTicks = Stopwatch.GetTimestamp();
+        _hangWatchdogStop = false;
+
+        var heartbeatTimer = new DispatcherTimer(DispatcherPriority.Normal, uiDispatcher)
+        {
+            Interval = TimeSpan.FromSeconds(1)
+        };
+        heartbeatTimer.Tick += (_, _) =>
+        {
+            Interlocked.Exchange(ref _lastUiHeartbeatTicks, Stopwatch.GetTimestamp());
+            _hangLoggedForCurrentStall = false;
+        };
+        heartbeatTimer.Start();
+
+        var watchdog = new Thread(() =>
+        {
+            while (!_hangWatchdogStop)
+            {
+                Thread.Sleep(2500);
+                if (_hangWatchdogStop) break;
+                long last = Interlocked.Read(ref _lastUiHeartbeatTicks);
+                double stallSec = (Stopwatch.GetTimestamp() - last) / (double)Stopwatch.Frequency;
+                if (stallSec >= 8.0 && !_hangLoggedForCurrentStall)
+                {
+                    _hangLoggedForCurrentStall = true;
+                    LogRawCrashEntry(
+                        "UI_HANG_WATCHDOG",
+                        $"UI thread unresponsive for {stallSec:F1}s.\nLastBreadcrumb: {_lastBreadcrumb}\nWorkingSetMB: {Environment.WorkingSet / (1024.0 * 1024.0):F1}");
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Priority = ThreadPriority.AboveNormal,
+            Name = "BetterNotes.UiHangWatchdog"
+        };
+        watchdog.Start();
+    }
+
+    internal static void StopUiHangWatchdog()
+    {
+        _hangWatchdogStop = true;
+    }
+
     [STAThread]
     public static int Main(string[] args)
     {
+        // Headless sandboxed Windows Ink worker mode: runs BEFORE WPF/SplashScreen/SingleInstance
+        // so native crashes or memory spikes inside Windows.UI.Input.Inking.dll can NEVER crash BetterNotes!
+        if (args.Length >= 1 && string.Equals(args[0], "--ink-worker", StringComparison.Ordinal))
+        {
+            int? parentPid = null;
+            for (int i = 1; i + 1 < args.Length; i++)
+            {
+                if (string.Equals(args[i], "--parent-pid", StringComparison.Ordinal) &&
+                    int.TryParse(args[i + 1], out int parsed))
+                {
+                    parentPid = parsed;
+                    break;
+                }
+            }
+            return BetterNotes.App.Search.InkRecognizerWorkerProcess.RunWorkerLoop(parentPid);
+        }
+
+        InstallNativeCrashFilter();
+
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
             App.RunEmergencyFlush();
@@ -20,10 +100,21 @@ public static class Program
             {
                 LogCrash("AppDomain.UnhandledException", ex);
             }
+            else
+            {
+                LogRawCrashEntry("AppDomain.UnhandledException", $"Non-CLR exception object: {e.ExceptionObject}");
+            }
+        };
+
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            LogCrash("TaskScheduler.UnobservedTaskException", e.Exception);
+            e.SetObserved();
         };
 
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {
+            StopUiHangWatchdog();
             App.RunEmergencyFlush();
         };
 
@@ -92,6 +183,64 @@ public static class Program
         }
     }
 
+    private static void InstallNativeCrashFilter()
+    {
+        try
+        {
+            _nativeExceptionFilter = OnNativeUnhandledException;
+            SetUnhandledExceptionFilter(_nativeExceptionFilter);
+        }
+        catch { }
+    }
+
+    private static int OnNativeUnhandledException(nint exceptionPointersPtr)
+    {
+        try
+        {
+            uint code = 0;
+            nint addr = 0;
+            string moduleName = "unknown";
+
+            if (exceptionPointersPtr != 0)
+            {
+                nint recordPtr = Marshal.ReadIntPtr(exceptionPointersPtr);
+                if (recordPtr != 0)
+                {
+                    code = (uint)Marshal.ReadInt32(recordPtr, 0);
+                    addr = Marshal.ReadIntPtr(recordPtr, IntPtr.Size == 8 ? 16 : 12);
+                    moduleName = ResolveModuleNameForAddress(addr);
+                }
+            }
+
+            LogRawCrashEntry(
+                "NATIVE_SEH_CRASH",
+                $"ExceptionCode: 0x{code:X8}\nExceptionAddress: 0x{addr.ToInt64():X}\nFaultingModule: {moduleName}\nThreadId: {Environment.CurrentManagedThreadId}\nLastBreadcrumb: {_lastBreadcrumb}\nManagedStack:\n{Environment.StackTrace}");
+        }
+        catch { }
+
+        // EXCEPTION_CONTINUE_SEARCH = 0 (allow Windows Error Reporting / default termination to finish)
+        return 0;
+    }
+
+    private static string ResolveModuleNameForAddress(nint address)
+    {
+        if (address == 0) return "unknown";
+        try
+        {
+            if (GetModuleHandleEx(0x00000004 | 0x00000002, address, out nint hMod) && hMod != 0)
+            {
+                char[] buf = new char[512];
+                int len = GetModuleFileName(hMod, buf, buf.Length);
+                if (len > 0)
+                {
+                    return new string(buf, 0, len);
+                }
+            }
+        }
+        catch { }
+        return "unknown";
+    }
+
     private static void ShowCrashDialog(Exception ex)
     {
         try
@@ -108,7 +257,12 @@ public static class Program
 
     internal static void LogCrash(string source, Exception ex)
     {
-        string entry = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] ({source})\n{ex}\n\n";
+        LogRawCrashEntry(source, $"LastBreadcrumb: {_lastBreadcrumb}\n{ex}");
+    }
+
+    internal static void LogRawCrashEntry(string source, string details)
+    {
+        string entry = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] ({source})\n{details}\n\n";
         try
         {
             Console.Error.WriteLine(entry);
@@ -123,4 +277,16 @@ public static class Program
         }
         catch { }
     }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int UnhandledExceptionFilterDelegate(nint exceptionPointers);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint SetUnhandledExceptionFilter(UnhandledExceptionFilterDelegate filter);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetModuleHandleEx(uint dwFlags, nint lpModuleName, out nint phModule);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int GetModuleFileName(nint hModule, [Out] char[] lpFilename, int nSize);
 }

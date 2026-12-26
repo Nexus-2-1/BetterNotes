@@ -928,7 +928,7 @@ public sealed class PdfExportService
                     try
                     {
                         SKBitmap bitmap;
-                        lock (PdfiumGate.SyncRoot)
+                        using (PdfiumGate.AcquireHighPriority())
                         {
                             stream.Position = 0;
                             bitmap = Conversion.ToImage(stream, page: new Index(pageIdx), leaveOpen: true, password: null, options: renderOpts);

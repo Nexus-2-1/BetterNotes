@@ -12,7 +12,7 @@ namespace BetterNotes.Core.Storage;
 /// Uses a standalone SQLite container (journal_mode=DELETE so no sidecar -wal/-shm files linger)
 /// with GZip-compressed UTF-8 JSON page blobs for O(1) instant auto-save and high space efficiency.
 /// </summary>
-public sealed class NotebookFileStore
+public sealed class NotebookFileStore : INotebookStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -21,11 +21,16 @@ public sealed class NotebookFileStore
     };
 
     private readonly string _connectionString;
+    private readonly bool _useWalMode;
     public string FilePath { get; }
+    public bool IsSplitFormat => false;
 
-    public NotebookFileStore(string filePath)
+    public void WarmSection(string sectionId) { }
+
+    public NotebookFileStore(string filePath, bool useWalMode = false)
     {
         FilePath = filePath;
+        _useWalMode = useWalMode;
         var dir = Path.GetDirectoryName(filePath);
         if (!string.IsNullOrWhiteSpace(dir))
         {
@@ -80,7 +85,8 @@ public sealed class NotebookFileStore
             {
                 conn.Open();
                 using var pragma = conn.CreateCommand();
-                pragma.CommandText = "PRAGMA foreign_keys = ON; PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;";
+                string journalMode = _useWalMode ? "WAL" : "DELETE";
+                pragma.CommandText = $"PRAGMA foreign_keys = ON; PRAGMA journal_mode = {journalMode}; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 5000;";
                 pragma.ExecuteNonQuery();
                 return conn;
             }
@@ -149,6 +155,8 @@ public sealed class NotebookFileStore
                 IsDeleted INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (PageId, ObjectId)
             );
+
+            CREATE INDEX IF NOT EXISTS IX_Pages_SectionId ON Pages(SectionId, SortOrder);
             """;
         cmd.ExecuteNonQuery();
     }
@@ -270,6 +278,45 @@ public sealed class NotebookFileStore
         return nb;
     }
 
+    public Section? LoadSectionById(string sectionId, string notebookId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT Id, Name, ColorHex, CreatedAtUtc, SortOrder FROM Sections WHERE Id = $id LIMIT 1;";
+        cmd.Parameters.AddWithValue("$id", sectionId);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+        return new Section
+        {
+            Id = reader.GetString(0),
+            NotebookId = notebookId,
+            Name = reader.GetString(1),
+            ColorHex = reader.GetString(2),
+            CreatedAtUtc = DateTime.Parse(reader.GetString(3)).ToUniversalTime(),
+            SortOrder = reader.GetInt32(4)
+        };
+    }
+
+    public NotePage? LoadPageById(string pageId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT Id, SectionId, Title, CreatedAtUtc, UpdatedAtUtc, SortOrder, IndentLevel FROM Pages WHERE Id = $id LIMIT 1;";
+        cmd.Parameters.AddWithValue("$id", pageId);
+        using var reader = cmd.ExecuteReader();
+        if (!reader.Read()) return null;
+        return new NotePage
+        {
+            Id = reader.GetString(0),
+            SectionId = reader.GetString(1),
+            Title = reader.GetString(2),
+            CreatedAtUtc = DateTime.Parse(reader.GetString(3)).ToUniversalTime(),
+            UpdatedAtUtc = DateTime.Parse(reader.GetString(4)).ToUniversalTime(),
+            SortOrder = reader.GetInt32(5),
+            IndentLevel = reader.GetInt32(6)
+        };
+    }
+
     public Section CreateSection(string notebookId, string name, string colorHex = "#0EA5E9")
     {
         var sec = new Section
@@ -333,6 +380,30 @@ public sealed class NotebookFileStore
         cmd.ExecuteNonQuery();
     }
 
+    public void SaveNotebookSectionOrder(IReadOnlyList<Section> orderedSections)
+    {
+        if (orderedSections.Count == 0) return;
+        ExecuteWithRetry(() =>
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "UPDATE Sections SET SortOrder = $sort WHERE Id = $id;";
+            var pSort = cmd.Parameters.Add("$sort", SqliteType.Integer);
+            var pId = cmd.Parameters.Add("$id", SqliteType.Text);
+            for (int i = 0; i < orderedSections.Count; i++)
+            {
+                orderedSections[i].SortOrder = i;
+                pSort.Value = i;
+                pId.Value = orderedSections[i].Id;
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+            return 0;
+        });
+    }
+
     public void DeleteSection(string sectionId)
     {
         using var conn = OpenConnection();
@@ -342,30 +413,143 @@ public sealed class NotebookFileStore
         cmd.ExecuteNonQuery();
     }
 
-    public NotePage CreatePage(string sectionId, string title = "Untitled page")
+    public int GetNextPageSortOrder(string sectionId)
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COALESCE(MAX(SortOrder), -1) + 1 FROM Pages WHERE SectionId = $secId;";
+        cmd.Parameters.AddWithValue("$secId", sectionId);
+        return Convert.ToInt32(cmd.ExecuteScalar());
+    }
+
+    public NotePage CreatePage(string sectionId, string title = "Untitled page", int indentLevel = 0)
     {
         var now = DateTime.UtcNow;
+        int clampedIndent = Math.Clamp(indentLevel, 0, 2);
         var page = new NotePage
         {
             SectionId = sectionId,
             Title = title,
             CreatedAtUtc = now,
-            UpdatedAtUtc = now
+            UpdatedAtUtc = now,
+            IndentLevel = clampedIndent
         };
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO Pages (Id, SectionId, Title, CreatedAtUtc, UpdatedAtUtc, SortOrder, IndentLevel)
             VALUES ($id, $secId, $title, $created, $updated,
-                    (SELECT COALESCE(MAX(SortOrder), -1) + 1 FROM Pages WHERE SectionId = $secId), 0);
+                    (SELECT COALESCE(MAX(SortOrder), -1) + 1 FROM Pages WHERE SectionId = $secId), $indent);
+            SELECT SortOrder FROM Pages WHERE Id = $id;
             """;
         cmd.Parameters.AddWithValue("$id", page.Id);
         cmd.Parameters.AddWithValue("$secId", page.SectionId);
         cmd.Parameters.AddWithValue("$title", page.Title);
         cmd.Parameters.AddWithValue("$created", page.CreatedAtUtc.ToString("O"));
         cmd.Parameters.AddWithValue("$updated", page.UpdatedAtUtc.ToString("O"));
-        cmd.ExecuteNonQuery();
+        cmd.Parameters.AddWithValue("$indent", clampedIndent);
+        page.SortOrder = Convert.ToInt32(cmd.ExecuteScalar());
         return page;
+    }
+
+    public NotePage CreatePageWithDocument(string sectionId, string title, PageDocument doc, int indentLevel = 0)
+    {
+        var now = DateTime.UtcNow;
+        int clampedIndent = Math.Clamp(indentLevel, 0, 2);
+        var page = new NotePage
+        {
+            SectionId = sectionId,
+            Title = title,
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now,
+            IndentLevel = clampedIndent
+        };
+        doc.PageId = page.Id;
+        byte[] compressed = CompressDocument(doc);
+        string nowIso = now.ToString("O");
+
+        ExecuteWithRetry(() =>
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO Pages (Id, SectionId, Title, CreatedAtUtc, UpdatedAtUtc, SortOrder, IndentLevel)
+                    VALUES ($id, $secId, $title, $created, $updated,
+                            (SELECT COALESCE(MAX(SortOrder), -1) + 1 FROM Pages WHERE SectionId = $secId), $indent);
+                    SELECT SortOrder FROM Pages WHERE Id = $id;
+                    """;
+                cmd.Parameters.AddWithValue("$id", page.Id);
+                cmd.Parameters.AddWithValue("$secId", page.SectionId);
+                cmd.Parameters.AddWithValue("$title", page.Title);
+                cmd.Parameters.AddWithValue("$created", nowIso);
+                cmd.Parameters.AddWithValue("$updated", nowIso);
+                cmd.Parameters.AddWithValue("$indent", clampedIndent);
+                page.SortOrder = Convert.ToInt32(cmd.ExecuteScalar());
+            }
+
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO PageDocuments (PageId, DataBlob, UpdatedAtUtc)
+                    VALUES ($id, $blob, $updated);
+                    """;
+                cmd.Parameters.AddWithValue("$id", page.Id);
+                cmd.Parameters.AddWithValue("$blob", compressed);
+                cmd.Parameters.AddWithValue("$updated", nowIso);
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+            return 0;
+        });
+
+        return page;
+    }
+
+    public void MovePagesToSectionFast(IReadOnlyList<NotePage> pages)
+    {
+        if (pages.Count == 0) return;
+        string nowIso = DateTime.UtcNow.ToString("O");
+        ExecuteWithRetry(() =>
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                UPDATE Pages
+                SET SectionId = $secId,
+                    SortOrder = $sort,
+                    IndentLevel = $indent,
+                    UpdatedAtUtc = $updated
+                WHERE Id = $id;
+                """;
+            var pSec = cmd.Parameters.Add("$secId", SqliteType.Text);
+            var pSort = cmd.Parameters.Add("$sort", SqliteType.Integer);
+            var pIndent = cmd.Parameters.Add("$indent", SqliteType.Integer);
+            var pUpdated = cmd.Parameters.Add("$updated", SqliteType.Text);
+            var pId = cmd.Parameters.Add("$id", SqliteType.Text);
+            pUpdated.Value = nowIso;
+
+            for (int i = 0; i < pages.Count; i++)
+            {
+                var p = pages[i];
+                p.UpdatedAtUtc = DateTime.UtcNow;
+                pSec.Value = p.SectionId;
+                pSort.Value = p.SortOrder;
+                pIndent.Value = Math.Clamp(p.IndentLevel, 0, 2);
+                pId.Value = p.Id;
+                cmd.ExecuteNonQuery();
+            }
+
+            tx.Commit();
+            return 0;
+        });
     }
 
     public void InsertExistingPageWithDocument(NotePage page, PageDocument doc)
@@ -437,21 +621,29 @@ public sealed class NotebookFileStore
 
     public void SaveSectionPageOrder(IReadOnlyList<NotePage> orderedPages)
     {
-        using var conn = OpenConnection();
-        using var tx = conn.BeginTransaction();
-        for (int i = 0; i < orderedPages.Count; i++)
+        if (orderedPages.Count == 0) return;
+        ExecuteWithRetry(() =>
         {
-            var p = orderedPages[i];
-            p.SortOrder = i;
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = "UPDATE Pages SET SortOrder = $sort, IndentLevel = $indent WHERE Id = $id;";
-            cmd.Parameters.AddWithValue("$sort", i);
-            cmd.Parameters.AddWithValue("$indent", Math.Clamp(p.IndentLevel, 0, 2));
-            cmd.Parameters.AddWithValue("$id", p.Id);
-            cmd.ExecuteNonQuery();
-        }
-        tx.Commit();
+            var pSort = cmd.Parameters.Add("$sort", SqliteType.Integer);
+            var pIndent = cmd.Parameters.Add("$indent", SqliteType.Integer);
+            var pId = cmd.Parameters.Add("$id", SqliteType.Text);
+            for (int i = 0; i < orderedPages.Count; i++)
+            {
+                var p = orderedPages[i];
+                p.SortOrder = i;
+                pSort.Value = i;
+                pIndent.Value = Math.Clamp(p.IndentLevel, 0, 2);
+                pId.Value = p.Id;
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+            return 0;
+        });
     }
 
     public void DeletePage(string pageId)
@@ -461,6 +653,63 @@ public sealed class NotebookFileStore
         cmd.CommandText = "DELETE FROM Pages WHERE Id = $id;";
         cmd.Parameters.AddWithValue("$id", pageId);
         cmd.ExecuteNonQuery();
+    }
+
+    public void DeletePages(IReadOnlyList<string> pageIds)
+    {
+        if (pageIds.Count == 0) return;
+        ExecuteWithRetry(() =>
+        {
+            using var conn = OpenConnection();
+            using var tx = conn.BeginTransaction();
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "DELETE FROM Pages WHERE Id = $id;";
+            var pId = cmd.Parameters.Add("$id", SqliteType.Text);
+            for (int i = 0; i < pageIds.Count; i++)
+            {
+                pId.Value = pageIds[i];
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+            return 0;
+        });
+    }
+
+    public bool HasAnyEmbeddedPdfs()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT 1 FROM EmbeddedPdfs LIMIT 1;";
+        return cmd.ExecuteScalar() != null;
+    }
+
+    public bool PagesReferenceAnyEmbeddedAsset(IReadOnlyList<string> pageIds)
+    {
+        if (pageIds.Count == 0) return false;
+        using var conn = OpenConnection();
+        using (var hasAssets = conn.CreateCommand())
+        {
+            hasAssets.CommandText = "SELECT 1 FROM EmbeddedPdfs LIMIT 1;";
+            if (hasAssets.ExecuteScalar() == null) return false;
+        }
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT DataBlob FROM PageDocuments WHERE PageId = $id;";
+        var pId = cmd.Parameters.Add("$id", SqliteType.Text);
+        for (int i = 0; i < pageIds.Count; i++)
+        {
+            pId.Value = pageIds[i];
+            if (cmd.ExecuteScalar() is byte[] bytes && bytes.Length > 0)
+            {
+                string json = DecompressToJson(bytes);
+                if (json.Contains("embeddedAssetId", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public PageDocument LoadPageDocument(string pageId)
@@ -539,7 +788,9 @@ public sealed class NotebookFileStore
     /// Streams a PDF file directly into this .notes SQLite container in 64 KB chunks
     /// (deduplicated by SHA-256), using constant low RAM even for 1000+ page / 200 MB PDFs.
     /// </summary>
-    public string EmbedPdfFromFile(string sourceFilePath)
+    public string EmbedPdfFromFile(string sourceFilePath, string? hintPageId = null) => EmbedPdfFromFileCore(sourceFilePath);
+
+    private string EmbedPdfFromFileCore(string sourceFilePath)
     {
         const int bufferSize = 64 * 1024;
         string sha256Hex;
@@ -602,7 +853,9 @@ public sealed class NotebookFileStore
         return sha256Hex;
     }
 
-    public string EmbedBytes(byte[] data, string fileName)
+    public string EmbedBytes(byte[] data, string fileName, string? hintPageId = null) => EmbedBytesCore(data, fileName);
+
+    private string EmbedBytesCore(byte[] data, string fileName)
     {
         string sha256Hex = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
 
@@ -640,7 +893,7 @@ public sealed class NotebookFileStore
         return sha256Hex;
     }
 
-    public byte[]? TryReadEmbeddedBytes(string assetId)
+    public byte[]? TryReadEmbeddedBytes(string assetId, string? hintPageId = null)
     {
         if (string.IsNullOrWhiteSpace(assetId)) return null;
         using var conn = OpenConnection();
@@ -650,7 +903,7 @@ public sealed class NotebookFileStore
         return cmd.ExecuteScalar() as byte[];
     }
 
-    public bool HasEmbeddedPdf(string assetId)
+    public bool HasEmbeddedPdf(string assetId, string? hintPageId = null)
     {
         if (string.IsNullOrWhiteSpace(assetId)) return false;
         using var conn = OpenConnection();
@@ -664,7 +917,7 @@ public sealed class NotebookFileStore
     /// Streams an embedded PDF out of this .notes file to a local cache file in 64 KB chunks.
     /// Skips extraction immediately if the cache file already exists with the exact expected byte size.
     /// </summary>
-    public bool TryExtractEmbeddedPdfToFile(string assetId, string destinationFilePath)
+    public bool TryExtractEmbeddedPdfToFile(string assetId, string destinationFilePath, string? hintPageId = null)
     {
         if (string.IsNullOrWhiteSpace(assetId)) return false;
 
@@ -740,7 +993,31 @@ public sealed class NotebookFileStore
     /// Streams an embedded PDF directly from this .notes file into another .notes file (e.g. cross-notebook Move/Copy)
     /// without buffering the PDF in RAM.
     /// </summary>
-    public bool CopyEmbeddedPdfTo(string assetId, NotebookFileStore targetStore)
+    public bool CopyEmbeddedPdfTo(string assetId, INotebookStore targetStore, string? sourceHintPageId = null, string? targetHintPageId = null)
+    {
+        if (string.IsNullOrWhiteSpace(assetId)) return false;
+        if (ReferenceEquals(this, targetStore) || targetStore.HasEmbeddedPdf(assetId, targetHintPageId)) return true;
+
+        if (targetStore is NotebookFileStore targetFileStore)
+        {
+            return CopyEmbeddedPdfToFileStore(assetId, targetFileStore);
+        }
+
+        if (targetStore is SplitNotebookStore targetSplitStore)
+        {
+            return targetSplitStore.ReceiveCopiedAssetFrom(this, assetId, targetHintPageId);
+        }
+
+        var bytes = TryReadEmbeddedBytes(assetId);
+        if (bytes == null) return false;
+        string fileName = GetEmbeddedAssetFileName(assetId) ?? "asset.bin";
+        targetStore.StoreEmbeddedAsset(assetId, fileName, bytes, targetHintPageId);
+        return true;
+    }
+
+    public bool CopyEmbeddedPdfTo(string assetId, NotebookFileStore targetStore) => CopyEmbeddedPdfToFileStore(assetId, targetStore);
+
+    private bool CopyEmbeddedPdfToFileStore(string assetId, NotebookFileStore targetStore)
     {
         if (string.IsNullOrWhiteSpace(assetId)) return false;
         if (ReferenceEquals(this, targetStore) || targetStore.HasEmbeddedPdf(assetId)) return true;
@@ -799,18 +1076,18 @@ public sealed class NotebookFileStore
     /// <summary>
     /// Removes embedded PDF blobs no longer referenced by any page in this .notes file and reclaims disk space.
     /// </summary>
-    public int PruneUnreferencedEmbeddedPdfs()
+    public int PruneUnreferencedEmbeddedPdfs(bool runVacuum = true)
     {
         using var conn = OpenConnection();
 
-        var existingAssets = new List<string>();
+        var existingAssets = new List<(string AssetId, long ByteLength)>();
         using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "SELECT AssetId FROM EmbeddedPdfs;";
+            cmd.CommandText = "SELECT AssetId, ByteLength FROM EmbeddedPdfs;";
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
-                existingAssets.Add(reader.GetString(0));
+                existingAssets.Add((reader.GetString(0), reader.IsDBNull(1) ? 0L : reader.GetInt64(1)));
             }
         }
 
@@ -829,7 +1106,14 @@ public sealed class NotebookFileStore
                 string pageId = reader.GetString(0);
                 if (reader.GetValue(1) is byte[] bytes && bytes.Length > 0)
                 {
-                    var doc = DecompressDocument(bytes, pageId);
+                    string json = DecompressToJson(bytes);
+                    // Fast skip: pages with no PDFs or images don't need full JSON deserialization
+                    if (!json.Contains("embeddedAssetId", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    var doc = JsonSerializer.Deserialize<PageDocument>(json, JsonOptions);
+                    if (doc == null) continue;
                     foreach (var pdf in doc.PdfPlacements)
                     {
                         if (!string.IsNullOrWhiteSpace(pdf.EmbeddedAssetId))
@@ -849,23 +1133,31 @@ public sealed class NotebookFileStore
         }
 
         int removed = 0;
+        long bytesRemoved = 0;
         using (var tx = conn.BeginTransaction())
         {
-            foreach (var assetId in existingAssets)
+            using var del = conn.CreateCommand();
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM EmbeddedPdfs WHERE AssetId = $id;";
+            var pId = del.Parameters.Add("$id", SqliteType.Text);
+            foreach (var (assetId, byteLen) in existingAssets)
             {
                 if (!referencedAssets.Contains(assetId))
                 {
-                    using var del = conn.CreateCommand();
-                    del.Transaction = tx;
-                    del.CommandText = "DELETE FROM EmbeddedPdfs WHERE AssetId = $id;";
-                    del.Parameters.AddWithValue("$id", assetId);
-                    removed += del.ExecuteNonQuery();
+                    pId.Value = assetId;
+                    int rows = del.ExecuteNonQuery();
+                    if (rows > 0)
+                    {
+                        removed += rows;
+                        bytesRemoved += byteLen;
+                    }
                 }
             }
             tx.Commit();
         }
 
-        if (removed > 0)
+        // Only rewrite the entire SQLite container via VACUUM when meaningful space (>= 2 MB) is reclaimed
+        if (runVacuum && removed > 0 && bytesRemoved >= 2L * 1024 * 1024)
         {
             using var vac = conn.CreateCommand();
             vac.CommandText = "VACUUM;";
@@ -886,22 +1178,22 @@ public sealed class NotebookFileStore
         return ms.ToArray();
     }
 
-    public static PageDocument DecompressDocument(byte[] blob, string pageId)
+    public static string DecompressToJson(byte[] blob)
     {
-        string json;
         // Detect GZip magic bytes 0x1F 0x8B
         if (blob.Length >= 2 && blob[0] == 0x1F && blob[1] == 0x8B)
         {
             using var input = new MemoryStream(blob);
             using var gz = new GZipStream(input, CompressionMode.Decompress);
             using var sr = new StreamReader(gz, Encoding.UTF8);
-            json = sr.ReadToEnd();
+            return sr.ReadToEnd();
         }
-        else
-        {
-            json = Encoding.UTF8.GetString(blob);
-        }
+        return Encoding.UTF8.GetString(blob);
+    }
 
+    public static PageDocument DecompressDocument(byte[] blob, string pageId)
+    {
+        string json = DecompressToJson(blob);
         return JsonSerializer.Deserialize<PageDocument>(json, JsonOptions) ?? new PageDocument { PageId = pageId };
     }
 
@@ -932,6 +1224,11 @@ public sealed class NotebookFileStore
         if (string.IsNullOrWhiteSpace(notesFilePath) || !File.Exists(notesFilePath))
         {
             return null;
+        }
+
+        if (SplitNotebookStore.IsSplitManifestFile(notesFilePath))
+        {
+            return SplitNotebookStore.TryReadNotebookIdReadOnly(notesFilePath);
         }
 
         try
@@ -974,7 +1271,7 @@ public sealed class NotebookFileStore
         return list;
     }
 
-    public string? GetEmbeddedAssetFileName(string assetId)
+    public string? GetEmbeddedAssetFileName(string assetId, string? hintPageId = null)
     {
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
@@ -983,7 +1280,7 @@ public sealed class NotebookFileStore
         return cmd.ExecuteScalar() as string;
     }
 
-    public void StoreEmbeddedAsset(string assetId, string fileName, byte[] bytes)
+    public void StoreEmbeddedAsset(string assetId, string fileName, byte[] bytes, string? hintPageId = null)
     {
         if (string.IsNullOrWhiteSpace(assetId) || bytes.Length == 0) return;
         using var conn = OpenConnection();
@@ -1142,6 +1439,11 @@ public sealed class NotebookFileStore
                 using (var dstConn = new SqliteConnection(dstCs))
                 {
                     dstConn.Open();
+                    using (var dstPragma = dstConn.CreateCommand())
+                    {
+                        dstPragma.CommandText = "PRAGMA journal_mode = DELETE;";
+                        dstPragma.ExecuteNonQuery();
+                    }
                     srcConn.BackupDatabase(dstConn);
                 }
 

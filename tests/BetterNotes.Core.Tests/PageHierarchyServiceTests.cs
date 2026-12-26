@@ -131,6 +131,26 @@ public class PageHierarchyServiceTests : IDisposable
         Assert.Equal(1, PageHierarchyService.ComputeVerticalDropIndent(pages, 3, insertBefore: false));
     }
 
+    [Fact]
+    public void NormalizeHierarchy_SkippedLevelSiblingBlock_StaysFlatUnderParent()
+    {
+        // Reproduces OneNote hierarchy where Übungen (level 0) has level-2 subpages ELT1_1..ELT1_4 directly beneath it.
+        var pages = new List<NotePage>
+        {
+            new() { Id = "p0", Title = "Übungen", IndentLevel = 0 },
+            new() { Id = "p1", Title = "ELT1_1", IndentLevel = 2 },
+            new() { Id = "p2", Title = "ELT1_2", IndentLevel = 2 },
+            new() { Id = "p3", Title = "ELT1_3", IndentLevel = 2 },
+            new() { Id = "p4", Title = "ELT1_4", IndentLevel = 2 }
+        };
+
+        PageHierarchyService.NormalizeHierarchy(pages);
+
+        Assert.Equal(new[] { 0, 1, 1, 1, 1 }, pages.Select(p => p.IndentLevel).ToArray());
+        Assert.True(PageHierarchyService.HasChildren(pages, 0));
+        Assert.False(PageHierarchyService.HasChildren(pages, 1));
+    }
+
     public void Dispose()
     {
         SqliteConnection.ClearAllPools();

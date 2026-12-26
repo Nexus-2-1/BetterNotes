@@ -21,11 +21,11 @@ public sealed class OneNoteImportBundle
             Id = Guid.NewGuid().ToString("N"),
             Name = Name,
             ColorHex = "#7C3AED",
-            Sections = Sections.Select(s => new Section
+            Sections = Sections.Select((s, idx) => new Section
             {
                 Id = Guid.NewGuid().ToString("N"),
                 Name = s.Name,
-                ColorHex = s.ColorHex,
+                ColorHex = OneNoteImportWriter.NormalizeImportedSectionColor(s.ColorHex, idx),
                 Pages = s.Pages.Select(p => new NotePage
                 {
                     Id = Guid.NewGuid().ToString("N"),
@@ -102,6 +102,133 @@ public static class OneNoteImportWriter
         "#9E1B24", "#006978", "#7A4E34", "#6B7280"
     ];
 
+    /// <summary>
+    /// Converts OneNote's pale stored pastel section tab colors (e.g. #B0D99B, #9BBCE8, #C0A9DE, #F7E38D)
+    /// into rich, vibrant BetterNotes section colors while preserving exact hue and leaving already-vivid
+    /// colors unchanged.
+    /// </summary>
+    public static string NormalizeImportedSectionColor(string? hex, int fallbackIndex = 0)
+    {
+        if (string.IsNullOrWhiteSpace(hex))
+        {
+            return DefaultSectionColors[Math.Abs(fallbackIndex) % DefaultSectionColors.Length];
+        }
+
+        string s = hex.Trim().TrimStart('#');
+        if (s.Length == 8) s = s[2..]; // strip alpha
+        if (s.Length != 6 ||
+            !byte.TryParse(s[0..2], System.Globalization.NumberStyles.HexNumber, null, out byte rByte) ||
+            !byte.TryParse(s[2..4], System.Globalization.NumberStyles.HexNumber, null, out byte gByte) ||
+            !byte.TryParse(s[4..6], System.Globalization.NumberStyles.HexNumber, null, out byte bByte))
+        {
+            return DefaultSectionColors[Math.Abs(fallbackIndex) % DefaultSectionColors.Length];
+        }
+
+        RgbToHsl(rByte / 255.0, gByte / 255.0, bByte / 255.0, out double h, out double sat, out double lum);
+
+        // OneNote stores pale light-mode tab tints (typically L >= 0.66, or muted pastel L > 0.56 & S < 0.68)
+        // whereas modern OneNote and BetterNotes render rich saturated tab pills (L ~ 0.36..0.48) with crisp white labels.
+        // Already-vivid colors (e.g. #3B82F6 with L=0.60, S=0.91) stay 100% untouched.
+        if (lum >= 0.66 || (lum > 0.56 && sat < 0.68))
+        {
+            if (sat < 0.12)
+            {
+                // Silver / Mist / Neutral gray -> clean medium slate gray
+                lum = Math.Clamp(lum * 0.56, 0.40, 0.50);
+            }
+            else
+            {
+                // Smoothly map pastel lightness [0.56..0.95] -> rich vibrant [0.38..0.47]
+                double t = Math.Clamp((lum - 0.56) / 0.39, 0.0, 1.0);
+                // Keep yellow/gold hues slightly lighter so they stay rich gold instead of muddy olive
+                bool isWarmYellow = h is >= 36.0 and <= 68.0;
+                double minL = isWarmYellow ? 0.40 : 0.36;
+                double maxL = isWarmYellow ? 0.48 : 0.46;
+                lum = minL + (1.0 - t) * (maxL - minL);
+
+                // Recover full saturation lost in OneNote's pastel encoding
+                sat = Math.Clamp(Math.Max(sat * 1.35, 0.56), 0.0, 0.84);
+            }
+
+            HslToRgb(h, sat, lum, out double nr, out double ng, out double nb);
+            byte outR = (byte)Math.Clamp(Math.Round(nr * 255.0), 0, 255);
+            byte outG = (byte)Math.Clamp(Math.Round(ng * 255.0), 0, 255);
+            byte outB = (byte)Math.Clamp(Math.Round(nb * 255.0), 0, 255);
+            return $"#{outR:X2}{outG:X2}{outB:X2}";
+        }
+
+        // Also gently enrich muted mid-tones that still look washed out
+        if (lum > 0.50 && sat >= 0.12 && sat < 0.42)
+        {
+            sat = Math.Clamp(sat * 1.30, 0.0, 0.72);
+            lum = Math.Min(lum, 0.47);
+            HslToRgb(h, sat, lum, out double nr, out double ng, out double nb);
+            byte outR = (byte)Math.Clamp(Math.Round(nr * 255.0), 0, 255);
+            byte outG = (byte)Math.Clamp(Math.Round(ng * 255.0), 0, 255);
+            byte outB = (byte)Math.Clamp(Math.Round(nb * 255.0), 0, 255);
+            return $"#{outR:X2}{outG:X2}{outB:X2}";
+        }
+
+        return $"#{rByte:X2}{gByte:X2}{bByte:X2}";
+    }
+
+    private static void RgbToHsl(double r, double g, double b, out double h, out double s, out double l)
+    {
+        double max = Math.Max(r, Math.Max(g, b));
+        double min = Math.Min(r, Math.Min(g, b));
+        l = (max + min) * 0.5;
+
+        double delta = max - min;
+        if (delta < 1e-6)
+        {
+            h = 0.0;
+            s = 0.0;
+            return;
+        }
+
+        s = l > 0.5 ? delta / (2.0 - max - min) : delta / (max + min);
+
+        if (max == r)
+        {
+            h = ((g - b) / delta + (g < b ? 6.0 : 0.0)) * 60.0;
+        }
+        else if (max == g)
+        {
+            h = ((b - r) / delta + 2.0) * 60.0;
+        }
+        else
+        {
+            h = ((r - g) / delta + 4.0) * 60.0;
+        }
+    }
+
+    private static void HslToRgb(double h, double s, double l, out double r, out double g, out double b)
+    {
+        if (s < 1e-6)
+        {
+            r = g = b = l;
+            return;
+        }
+
+        double q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+        double p = 2.0 * l - q;
+        double hk = ((h % 360.0) + 360.0) % 360.0 / 360.0;
+
+        r = HueToRgb(p, q, hk + 1.0 / 3.0);
+        g = HueToRgb(p, q, hk);
+        b = HueToRgb(p, q, hk - 1.0 / 3.0);
+    }
+
+    private static double HueToRgb(double p, double q, double t)
+    {
+        if (t < 0.0) t += 1.0;
+        if (t > 1.0) t -= 1.0;
+        if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+        if (t < 0.5) return q;
+        if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+        return p;
+    }
+
     public static (string NotebookId, string SectionId, string PageId, int PagesImported) ImportAsNewNotebook(
         NotebookRepository repository,
         OneNoteImportBundle bundle,
@@ -113,7 +240,8 @@ public static class OneNoteImportWriter
         var nb = repository.CreateNotebookInFolder(
             string.IsNullOrWhiteSpace(bundle.Name) ? "Imported OneNote" : bundle.Name,
             targetFolder,
-            "#7C3AED");
+            "#7C3AED",
+            useSplitSections: true);
 
         // Remove the auto-created empty default section/page after we populate real sections
         var initialDefaultSec = nb.Sections.FirstOrDefault();
@@ -126,9 +254,7 @@ public static class OneNoteImportWriter
         for (int sIdx = 0; sIdx < bundle.Sections.Count; sIdx++)
         {
             var srcSec = bundle.Sections[sIdx];
-            string color = string.IsNullOrWhiteSpace(srcSec.ColorHex)
-                ? DefaultSectionColors[sIdx % DefaultSectionColors.Length]
-                : srcSec.ColorHex;
+            string color = NormalizeImportedSectionColor(srcSec.ColorHex, sIdx);
             var dstSec = repository.CreateSection(nb.Id, srcSec.Name, color);
             firstSecId ??= dstSec.Id;
 
@@ -176,9 +302,7 @@ public static class OneNoteImportWriter
         for (int sIdx = 0; sIdx < bundle.Sections.Count; sIdx++)
         {
             var srcSec = bundle.Sections[sIdx];
-            string color = string.IsNullOrWhiteSpace(srcSec.ColorHex)
-                ? DefaultSectionColors[sIdx % DefaultSectionColors.Length]
-                : srcSec.ColorHex;
+            string color = NormalizeImportedSectionColor(srcSec.ColorHex, sIdx);
             var dstSec = repository.CreateSection(targetNotebookId, srcSec.Name, color);
             firstSecId ??= dstSec.Id;
 
@@ -454,6 +578,21 @@ public static class OneNoteImportWriter
 
             repository.SavePageDocument(doc);
             createdPages.Add(page);
+        }
+
+        if (createdPages.Count > 0)
+        {
+            // Normalize hierarchy only among the newly imported pages without overwriting
+            // the sort order or manifest entries of pages already in this section!
+            var originalIndents = createdPages.Select(p => p.IndentLevel).ToArray();
+            BetterNotes.Core.Canvas.PageHierarchyService.NormalizeHierarchy(createdPages);
+            for (int i = 0; i < createdPages.Count; i++)
+            {
+                if (createdPages[i].IndentLevel != originalIndents[i])
+                {
+                    repository.SetPageIndentLevel(createdPages[i].Id, createdPages[i].IndentLevel);
+                }
+            }
         }
 
         return createdPages;

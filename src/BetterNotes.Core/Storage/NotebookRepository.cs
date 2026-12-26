@@ -15,10 +15,25 @@ public sealed class NotebookRepository
 {
     private readonly string _connectionString;
     private readonly object _storeLock = new();
-    private readonly Dictionary<string, NotebookFileStore> _storeByNotebookId = new();
-    private readonly Dictionary<string, NotebookFileStore> _storeBySectionId = new();
-    private readonly Dictionary<string, NotebookFileStore> _storeByPageId = new();
-    private readonly Dictionary<NotebookFileStore, string> _notebookIdByStore = new();
+    private readonly Dictionary<string, INotebookStore> _storeByNotebookId = new();
+    private readonly Dictionary<string, INotebookStore> _storeBySectionId = new();
+    private readonly Dictionary<string, INotebookStore> _storeByPageId = new();
+    private readonly Dictionary<INotebookStore, string> _notebookIdByStore = new();
+
+    private static INotebookStore OpenNotebookStore(string filePath)
+    {
+        return SplitNotebookStore.IsSplitManifestFile(filePath)
+            ? new SplitNotebookStore(filePath)
+            : new NotebookFileStore(filePath);
+    }
+
+    public bool IsNotebookSplitFormat(string notebookId)
+    {
+        lock (_storeLock)
+        {
+            return _storeByNotebookId.TryGetValue(notebookId, out var store) && store.IsSplitFormat;
+        }
+    }
     private readonly NotebookSyncEngine? _syncEngine;
     private readonly bool _forceSyncAllPaths;
 
@@ -293,8 +308,39 @@ public sealed class NotebookRepository
 
     public List<Notebook> LoadHierarchy()
     {
+        return LoadHierarchy(deferCloudPlaceholders: false, out _);
+    }
+
+    public bool IsNotebookMounted(string notebookId)
+    {
         lock (_storeLock)
         {
+            return _storeByNotebookId.ContainsKey(notebookId);
+        }
+    }
+
+    public List<Notebook> LoadHierarchy(
+        bool deferCloudPlaceholders,
+        out List<(string Id, string FilePath, int SortOrder)> deferredCloudLinks,
+        string? priorityNotebookId = null,
+        Action<double, string>? progressCallback = null,
+        string? prioritySectionId = null,
+        bool onlyPriorityNotebook = false)
+    {
+        deferredCloudLinks = [];
+
+        Dictionary<string, INotebookStore> existingLocalByPath;
+        lock (_storeLock)
+        {
+            existingLocalByPath = new Dictionary<string, INotebookStore>(StringComparer.OrdinalIgnoreCase);
+            foreach (var store in _storeByNotebookId.Values)
+            {
+                try
+                {
+                    existingLocalByPath[Path.GetFullPath(store.FilePath)] = store;
+                }
+                catch { }
+            }
             _storeByNotebookId.Clear();
             _storeBySectionId.Clear();
             _storeByPageId.Clear();
@@ -313,10 +359,25 @@ public sealed class NotebookRepository
             }
         }
 
+        // Load the last-opened (priority) notebook first so progress reports it immediately
+        if (!string.IsNullOrWhiteSpace(priorityNotebookId) && links.Count > 1)
+        {
+            int pIdx = links.FindIndex(l => string.Equals(l.Id, priorityNotebookId, StringComparison.Ordinal));
+            if (pIdx > 0)
+            {
+                var p = links[pIdx];
+                links.RemoveAt(pIdx);
+                links.Insert(0, p);
+            }
+        }
+
         var notebooks = new List<Notebook>();
         var missingLinks = new List<(string Id, string FilePath)>();
-        foreach (var (linkId, filePath, sortOrder) in links)
+        int totalLinks = onlyPriorityNotebook ? 1 : Math.Max(1, links.Count);
+
+        for (int idx = 0; idx < links.Count; idx++)
         {
+            var (linkId, filePath, sortOrder) = links[idx];
             if (!File.Exists(filePath))
             {
                 missingLinks.Add((linkId, filePath));
@@ -325,27 +386,100 @@ public sealed class NotebookRepository
 
             try
             {
-                NotebookFileStore store;
-                Notebook nb;
-                if (ShouldUseSyncForPath(filePath, linkId))
+                string displayName = Path.GetFileNameWithoutExtension(filePath);
+                bool isPriority = !string.IsNullOrWhiteSpace(priorityNotebookId)
+                    ? string.Equals(linkId, priorityNotebookId, StringComparison.Ordinal)
+                    : idx == 0;
+
+                // When onlyPriorityNotebook is true (startup), open ONLY the latest-used notebook and
+                // keep all other notebooks deferred until the user actually switches to them!
+                if (onlyPriorityNotebook && !isPriority && notebooks.Count > 0)
                 {
-                    store = _syncEngine!.MountNotebook(filePath, out nb);
+                    deferredCloudLinks.Add((linkId, filePath, sortOrder));
+                    continue;
+                }
+
+                bool useSync = ShouldUseSyncForPath(filePath, linkId);
+                bool isCloudPlaceholder = NotebookSyncEngine.IsCloudPlaceholderFile(filePath);
+                bool hasLocalCache = useSync && _syncEngine != null && _syncEngine.HasLocalWorkingCache(linkId);
+
+                // Defer non-priority cloud-only notebooks so startup doesn't wait for unrelated OneDrive downloads,
+                // while ALWAYS loading the last-opened (priority) notebook on the splash screen with live status.
+                if (deferCloudPlaceholders && isCloudPlaceholder && !hasLocalCache && !isPriority)
+                {
+                    deferredCloudLinks.Add((linkId, filePath, sortOrder));
+                    continue;
+                }
+
+                double stepFrac = onlyPriorityNotebook ? 0.15 : (double)idx / totalLinks;
+                if (isCloudPlaceholder && !hasLocalCache)
+                {
+                    progressCallback?.Invoke(stepFrac, $"Downloading \"{displayName}\" from OneDrive...");
                 }
                 else
                 {
-                    store = new NotebookFileStore(filePath);
+                    progressCallback?.Invoke(stepFrac, $"Loading \"{displayName}\"...");
+                }
+
+                INotebookStore store;
+                Notebook nb;
+                string? targetSecForThisNb = isPriority ? prioritySectionId : null;
+                if (useSync)
+                {
+                    // Reuse already-mounted sync store instead of re-merging the whole .notes DB on every hierarchy refresh!
+                    if (_syncEngine!.TryGetMountedStore(filePath, out _, out var mountedStore))
+                    {
+                        store = mountedStore;
+                        nb = store.LoadNotebook();
+                        nb.FilePath = Path.GetFullPath(filePath);
+                    }
+                    else
+                    {
+                        store = _syncEngine!.MountNotebook(
+                            filePath,
+                            out nb,
+                            knownNotebookId: linkId,
+                            prioritySectionId: targetSecForThisNb);
+                    }
+                }
+                else
+                {
+                    string fullPath = Path.GetFullPath(filePath);
+                    store = existingLocalByPath.TryGetValue(fullPath, out var existing)
+                        ? existing
+                        : OpenNotebookStore(filePath);
                     nb = store.LoadNotebook();
+                    if (isPriority && store.IsSplitFormat)
+                    {
+                        string? secToWarm = !string.IsNullOrWhiteSpace(targetSecForThisNb) &&
+                                            nb.Sections.Any(s => s.Id == targetSecForThisNb)
+                            ? targetSecForThisNb
+                            : nb.Sections.FirstOrDefault()?.Id;
+                        if (!string.IsNullOrWhiteSpace(secToWarm))
+                        {
+                            var secObj = nb.Sections.FirstOrDefault(s => s.Id == secToWarm);
+                            if (secObj != null)
+                            {
+                                progressCallback?.Invoke(stepFrac + 0.5 / totalLinks, $"Loading section \"{secObj.Name}\"...");
+                            }
+                            store.WarmSection(secToWarm);
+                        }
+                    }
                 }
 
                 nb.SortOrder = sortOrder;
                 notebooks.Add(nb);
                 IndexNotebookStore(nb, store);
+                progressCallback?.Invoke((double)(idx + 1) / totalLinks, $"Loaded \"{nb.Name}\"");
             }
             catch
             {
                 // Skip unreadable/corrupted .notes link without crashing startup
             }
         }
+
+        // Restore original SortOrder after priority-first mounting
+        notebooks.Sort((a, b) => a.SortOrder.CompareTo(b.SortOrder));
 
         // Automatically clean up orphaned .sync/<nbId> folders for notebooks moved or deleted in Explorer
         if (missingLinks.Count > 0)
@@ -365,6 +499,42 @@ public sealed class NotebookRepository
         return notebooks;
     }
 
+    public Notebook? MountDeferredNotebookLink(string linkId, string filePath, int sortOrder)
+    {
+        if (!File.Exists(filePath)) return null;
+        try
+        {
+            INotebookStore store;
+            Notebook nb;
+            if (ShouldUseSyncForPath(filePath, linkId))
+            {
+                if (_syncEngine!.TryGetMountedStore(filePath, out _, out var mountedStore))
+                {
+                    store = mountedStore;
+                    nb = store.LoadNotebook();
+                    nb.FilePath = Path.GetFullPath(filePath);
+                }
+                else
+                {
+                    store = _syncEngine!.MountNotebook(filePath, out nb, knownNotebookId: linkId);
+                }
+            }
+            else
+            {
+                store = OpenNotebookStore(filePath);
+                nb = store.LoadNotebook();
+            }
+
+            nb.SortOrder = sortOrder;
+            IndexNotebookStore(nb, store);
+            return nb;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private bool ShouldUseSyncForPath(string filePath, string? notebookId = null)
     {
         if (_syncEngine == null) return false;
@@ -377,7 +547,7 @@ public sealed class NotebookRepository
         return false;
     }
 
-    private void IndexNotebookStore(Notebook nb, NotebookFileStore store)
+    private void IndexNotebookStore(Notebook nb, INotebookStore store)
     {
         lock (_storeLock)
         {
@@ -394,7 +564,7 @@ public sealed class NotebookRepository
         }
     }
 
-    private string? GetNotebookIdForStore(NotebookFileStore? store)
+    private string? GetNotebookIdForStore(INotebookStore? store)
     {
         if (store == null) return null;
         lock (_storeLock)
@@ -414,8 +584,25 @@ public sealed class NotebookRepository
     /// </summary>
     public List<Notebook> EnsureDefaultNotebookAndLoadHierarchy()
     {
-        var existing = LoadHierarchy();
-        if (existing.Count > 0)
+        return EnsureDefaultNotebookAndLoadHierarchyFast(out _);
+    }
+
+    public List<Notebook> EnsureDefaultNotebookAndLoadHierarchyFast(
+        out List<(string Id, string FilePath, int SortOrder)> deferredCloudLinks,
+        bool deferCloudPlaceholders = false,
+        string? priorityNotebookId = null,
+        Action<double, string>? progressCallback = null,
+        string? prioritySectionId = null,
+        bool onlyPriorityNotebook = false)
+    {
+        var existing = LoadHierarchy(
+            deferCloudPlaceholders,
+            out deferredCloudLinks,
+            priorityNotebookId,
+            progressCallback,
+            prioritySectionId,
+            onlyPriorityNotebook);
+        if (existing.Count > 0 || deferredCloudLinks.Count > 0)
         {
             return existing;
         }
@@ -442,10 +629,12 @@ public sealed class NotebookRepository
     public Notebook CreateNotebook(string name, string colorHex = "#6366F1")
         => CreateNotebookInFolder(name, DefaultNotebooksFolder, colorHex);
 
-    public Notebook CreateNotebookInFolder(string name, string folderPath, string colorHex = "#3B82F6")
+    public Notebook CreateNotebookInFolder(string name, string folderPath, string colorHex = "#3B82F6", bool useSplitSections = false)
     {
         Directory.CreateDirectory(folderPath);
-        string notesPath = NotebookFileStore.BuildSafeNotesFilePath(folderPath, name);
+        string notesPath = useSplitSections
+            ? SplitNotebookStore.BuildSafeSplitNotebookPath(folderPath, name)
+            : NotebookFileStore.BuildSafeNotesFilePath(folderPath, name);
         var nb = new Notebook
         {
             Name = name,
@@ -454,10 +643,12 @@ public sealed class NotebookRepository
             CreatedAtUtc = DateTime.UtcNow
         };
 
-        var canonicalStore = new NotebookFileStore(notesPath);
+        INotebookStore canonicalStore = useSplitSections
+            ? new SplitNotebookStore(notesPath)
+            : new NotebookFileStore(notesPath);
         canonicalStore.SaveMetadata(nb);
 
-        NotebookFileStore activeStore = canonicalStore;
+        INotebookStore activeStore = canonicalStore;
         if (ShouldUseSyncForPath(notesPath, nb.Id))
         {
             activeStore = _syncEngine!.MountNotebook(notesPath, out var syncedNb);
@@ -469,6 +660,138 @@ public sealed class NotebookRepository
         using var conn = OpenConnection();
         RegisterNotebookLink(conn, nb.Id, notesPath);
         return nb;
+    }
+
+    /// <summary>
+    /// Safely converts an existing legacy single-file <c>MyNotebook.notes</c> into a split per-section
+    /// folder (<c>MyNotebook\MyNotebook.notes</c> + one <c>.bnsec</c> file per section), preserving all
+    /// Notebook/Section/Page IDs, internal page links, ink, text, widgets, and embedded PDFs/images.
+    /// </summary>
+    public Notebook ConvertNotebookToSplitSections(
+        string notebookId,
+        IProgress<(int Current, int Total, string Status)>? progress = null)
+    {
+        INotebookStore? oldStore;
+        lock (_storeLock)
+        {
+            _storeByNotebookId.TryGetValue(notebookId, out oldStore);
+        }
+        if (oldStore == null)
+        {
+            throw new InvalidOperationException("Notebook is not mounted.");
+        }
+        if (oldStore.IsSplitFormat)
+        {
+            return oldStore.LoadNotebook();
+        }
+
+        string oldCanonicalPath = _syncEngine?.GetCanonicalPath(notebookId) ?? oldStore.FilePath;
+        string parentDir = Path.GetDirectoryName(oldCanonicalPath) ?? DefaultNotebooksFolder;
+        var sourceNb = oldStore.LoadNotebook();
+        string newManifestPath = SplitNotebookStore.BuildSafeSplitNotebookPath(parentDir, sourceNb.Name);
+
+        int totalPages = Math.Max(1, sourceNb.Sections.Sum(s => s.Pages.Count));
+        int done = 0;
+
+        progress?.Report((0, totalPages, $"Creating split folder for \"{sourceNb.Name}\"..."));
+
+        var splitStore = new SplitNotebookStore(newManifestPath);
+        splitStore.SaveMetadata(new Notebook
+        {
+            Id = sourceNb.Id,
+            Name = sourceNb.Name,
+            ColorHex = sourceNb.ColorHex,
+            CreatedAtUtc = sourceNb.CreatedAtUtc,
+            FilePath = newManifestPath
+        });
+
+        foreach (var sec in sourceNb.Sections)
+        {
+            splitStore.InsertExistingSection(new Section
+            {
+                Id = sec.Id,
+                NotebookId = sourceNb.Id,
+                Name = sec.Name,
+                ColorHex = sec.ColorHex,
+                CreatedAtUtc = sec.CreatedAtUtc,
+                SortOrder = sec.SortOrder
+            });
+
+            var copiedAssetsForSec = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var page in sec.Pages)
+            {
+                progress?.Report((done, totalPages, $"Splitting \"{sec.Name}\" / \"{page.Title}\"..."));
+                var doc = oldStore.LoadPageDocument(page.Id);
+                splitStore.InsertExistingPageWithDocument(page, doc);
+
+                foreach (var pdf in doc.PdfPlacements)
+                {
+                    if (!string.IsNullOrWhiteSpace(pdf.EmbeddedAssetId) && copiedAssetsForSec.Add(pdf.EmbeddedAssetId))
+                    {
+                        oldStore.CopyEmbeddedPdfTo(pdf.EmbeddedAssetId, splitStore, page.Id, page.Id);
+                    }
+                }
+                foreach (var img in doc.Images)
+                {
+                    if (!string.IsNullOrWhiteSpace(img.EmbeddedAssetId) && copiedAssetsForSec.Add(img.EmbeddedAssetId))
+                    {
+                        oldStore.CopyEmbeddedPdfTo(img.EmbeddedAssetId, splitStore, page.Id, page.Id);
+                    }
+                }
+                done++;
+            }
+        }
+
+        splitStore.CopySnapshotToFile(newManifestPath);
+
+        // Preserve original SortOrder in NotebookLinks
+        int oldSortOrder = 0;
+        using (var conn = OpenConnection())
+        {
+            using (var getSort = conn.CreateCommand())
+            {
+                getSort.CommandText = "SELECT SortOrder FROM NotebookLinks WHERE Id = $id;";
+                getSort.Parameters.AddWithValue("$id", sourceNb.Id);
+                var obj = getSort.ExecuteScalar();
+                if (obj != null && obj != DBNull.Value) oldSortOrder = Convert.ToInt32(obj);
+            }
+
+            _syncEngine?.UnmountNotebook(sourceNb.Id, flushBeforeUnmount: false, deleteSyncFolder: true);
+
+            using (var delOldLink = conn.CreateCommand())
+            {
+                delOldLink.CommandText = "DELETE FROM NotebookLinks WHERE Id = $id;";
+                delOldLink.Parameters.AddWithValue("$id", sourceNb.Id);
+                delOldLink.ExecuteNonQuery();
+            }
+            RegisterNotebookLink(conn, sourceNb.Id, newManifestPath, explicitSortOrder: oldSortOrder);
+        }
+
+        // Remove old single-file .notes only AFTER the new split folder is verified on disk
+        if (File.Exists(newManifestPath) && File.Exists(oldCanonicalPath) &&
+            !string.Equals(Path.GetFullPath(oldCanonicalPath), Path.GetFullPath(newManifestPath), StringComparison.OrdinalIgnoreCase))
+        {
+            SqliteConnection.ClearAllPools();
+            try { File.Delete(oldCanonicalPath); } catch { }
+        }
+
+        // Mount the new split folder cleanly (with sync if in OneDrive/cloud)
+        INotebookStore mountedStore;
+        Notebook mountedNb;
+        if (ShouldUseSyncForPath(newManifestPath, sourceNb.Id))
+        {
+            mountedStore = _syncEngine!.MountNotebook(newManifestPath, out mountedNb, knownNotebookId: sourceNb.Id);
+        }
+        else
+        {
+            mountedStore = splitStore;
+            mountedNb = splitStore.LoadNotebook();
+        }
+        mountedNb.SortOrder = oldSortOrder;
+        IndexNotebookStore(mountedNb, mountedStore);
+
+        progress?.Report((totalPages, totalPages, "Split complete."));
+        return mountedNb;
     }
 
     public Notebook OpenExistingNotebookFile(string notesFilePath)
@@ -495,7 +818,7 @@ public sealed class NotebookRepository
             }
         }
 
-        NotebookFileStore store;
+        INotebookStore store;
         Notebook nb;
         if (ShouldUseSyncForPath(notesFilePath, probedId))
         {
@@ -503,7 +826,7 @@ public sealed class NotebookRepository
         }
         else
         {
-            store = new NotebookFileStore(notesFilePath);
+            store = OpenNotebookStore(notesFilePath);
             nb = store.LoadNotebook();
         }
 
@@ -567,7 +890,7 @@ public sealed class NotebookRepository
 
     public void RenameNotebook(string notebookId, string newName)
     {
-        NotebookFileStore? store;
+        INotebookStore? store;
         lock (_storeLock) { if (!_storeByNotebookId.TryGetValue(notebookId, out store)) return; }
         var nb = store.LoadNotebook();
         nb.Name = newName;
@@ -577,7 +900,7 @@ public sealed class NotebookRepository
 
     public void SetNotebookColor(string notebookId, string colorHex)
     {
-        NotebookFileStore? store;
+        INotebookStore? store;
         lock (_storeLock) { if (!_storeByNotebookId.TryGetValue(notebookId, out store)) return; }
         var nb = store.LoadNotebook();
         nb.ColorHex = colorHex;
@@ -606,9 +929,14 @@ public sealed class NotebookRepository
     public void DeleteNotebook(string notebookId)
     {
         string? filePath = _syncEngine?.GetCanonicalPath(notebookId);
+        bool isSplit = false;
         lock (_storeLock)
         {
-            filePath ??= _storeByNotebookId.TryGetValue(notebookId, out var store) ? store.FilePath : null;
+            if (_storeByNotebookId.TryGetValue(notebookId, out var store))
+            {
+                filePath ??= store.FilePath;
+                isSplit = store.IsSplitFormat;
+            }
         }
         _syncEngine?.UnmountNotebook(notebookId, flushBeforeUnmount: false, deleteSyncFolder: true);
         UnlinkNotebook(notebookId);
@@ -616,9 +944,29 @@ public sealed class NotebookRepository
         if (!string.IsNullOrWhiteSpace(filePath))
         {
             NotebookSyncEngine.CleanupOrphanedSyncFolder(filePath, notebookId);
-            if (File.Exists(filePath))
+            SqliteConnection.ClearAllPools();
+            if (isSplit || SplitNotebookStore.IsSplitManifestFile(filePath))
             {
-                SqliteConnection.ClearAllPools();
+                string? nbDir = Path.GetDirectoryName(filePath);
+                try { if (File.Exists(filePath)) File.Delete(filePath); } catch { }
+                if (!string.IsNullOrWhiteSpace(nbDir) && Directory.Exists(nbDir))
+                {
+                    foreach (var secFile in Directory.GetFiles(nbDir, $"*{SplitNotebookStore.SectionFileExtension}"))
+                    {
+                        try { File.Delete(secFile); } catch { }
+                    }
+                    try
+                    {
+                        if (Directory.GetFileSystemEntries(nbDir).Length == 0)
+                        {
+                            Directory.Delete(nbDir, recursive: false);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            else if (File.Exists(filePath))
+            {
                 try { File.Delete(filePath); } catch { }
             }
         }
@@ -628,7 +976,7 @@ public sealed class NotebookRepository
 
     public Section CreateSection(string notebookId, string name, string colorHex = "#0EA5E9")
     {
-        NotebookFileStore store;
+        INotebookStore store;
         lock (_storeLock) { store = _storeByNotebookId[notebookId]; }
         var sec = store.CreateSection(notebookId, name, colorHex);
         lock (_storeLock) { _storeBySectionId[sec.Id] = store; }
@@ -638,33 +986,43 @@ public sealed class NotebookRepository
 
     public void RenameSection(string sectionId, string newName)
     {
-        NotebookFileStore? store;
+        INotebookStore? store;
         lock (_storeLock) { _storeBySectionId.TryGetValue(sectionId, out store); }
         if (store == null) return;
         store.RenameSection(sectionId, newName);
         if (_syncEngine != null && GetNotebookIdForStore(store) is string nbId)
         {
-            var sec = store.LoadNotebook().Sections.FirstOrDefault(s => s.Id == sectionId);
+            var sec = store.LoadSectionById(sectionId, nbId);
             if (sec != null) _syncEngine.RecordSectionUpserted(nbId, sec);
         }
     }
 
     public void SetSectionColor(string sectionId, string colorHex)
     {
-        NotebookFileStore? store;
+        INotebookStore? store;
         lock (_storeLock) { _storeBySectionId.TryGetValue(sectionId, out store); }
         if (store == null) return;
         store.SetSectionColor(sectionId, colorHex);
         if (_syncEngine != null && GetNotebookIdForStore(store) is string nbId)
         {
-            var sec = store.LoadNotebook().Sections.FirstOrDefault(s => s.Id == sectionId);
+            var sec = store.LoadSectionById(sectionId, nbId);
             if (sec != null) _syncEngine.RecordSectionUpserted(nbId, sec);
         }
     }
 
-    public void DeleteSection(string sectionId)
+    public void SaveNotebookSectionOrder(string notebookId, IReadOnlyList<Section> orderedSections)
     {
-        NotebookFileStore? store;
+        if (orderedSections.Count == 0) return;
+        INotebookStore? store;
+        lock (_storeLock) { _storeByNotebookId.TryGetValue(notebookId, out store); }
+        if (store == null) return;
+        store.SaveNotebookSectionOrder(orderedSections);
+        _syncEngine?.RecordSectionsUpserted(notebookId, orderedSections);
+    }
+
+    public void DeleteSection(string sectionId, bool deferAssetPrune = false)
+    {
+        INotebookStore? store;
         lock (_storeLock)
         {
             _storeBySectionId.TryGetValue(sectionId, out store);
@@ -672,11 +1030,26 @@ public sealed class NotebookRepository
         }
         if (store != null)
         {
+            bool hasAssets = !store.IsSplitFormat && store.HasAnyEmbeddedPdfs();
             store.DeleteSection(sectionId);
-            store.PruneUnreferencedEmbeddedPdfs();
             if (_syncEngine != null && GetNotebookIdForStore(store) is string nbId)
             {
                 _syncEngine.RecordSectionDeleted(nbId, sectionId);
+            }
+            if (hasAssets)
+            {
+                if (deferAssetPrune)
+                {
+                    var capturedStore = store;
+                    _ = Task.Run(() =>
+                    {
+                        try { capturedStore.PruneUnreferencedEmbeddedPdfs(); } catch { }
+                    });
+                }
+                else
+                {
+                    store.PruneUnreferencedEmbeddedPdfs();
+                }
             }
         }
     }
@@ -685,39 +1058,54 @@ public sealed class NotebookRepository
 
     public NotePage CreatePage(string sectionId, string title = "Untitled page")
     {
-        NotebookFileStore store;
+        INotebookStore store;
         lock (_storeLock) { store = _storeBySectionId[sectionId]; }
         var page = store.CreatePage(sectionId, title);
         lock (_storeLock) { _storeByPageId[page.Id] = store; }
         if (_syncEngine != null && GetNotebookIdForStore(store) is string nbId)
         {
+            _syncEngine.MarkNewPageSnapshotEmpty(nbId, page.Id);
             _syncEngine.RecordPageMetadataUpserted(nbId, page);
+        }
+        return page;
+    }
+
+    public NotePage CreatePageWithDocument(string sectionId, string title, PageDocument doc, int indentLevel = 0)
+    {
+        INotebookStore store;
+        lock (_storeLock) { store = _storeBySectionId[sectionId]; }
+        var page = store.CreatePageWithDocument(sectionId, title, doc, indentLevel);
+        lock (_storeLock) { _storeByPageId[page.Id] = store; }
+        if (_syncEngine != null && GetNotebookIdForStore(store) is string nbId)
+        {
+            _syncEngine.MarkNewPageSnapshotEmpty(nbId, page.Id);
+            _syncEngine.RecordPageDocumentSaved(nbId, doc, page);
         }
         return page;
     }
 
     public void RenamePage(string pageId, string newTitle)
     {
-        NotebookFileStore? store;
+        INotebookStore? store;
         lock (_storeLock) { _storeByPageId.TryGetValue(pageId, out store); }
         if (store == null) return;
         store.RenamePage(pageId, newTitle);
         if (_syncEngine != null && GetNotebookIdForStore(store) is string nbId)
         {
-            var pg = store.LoadNotebook().Sections.SelectMany(s => s.Pages).FirstOrDefault(p => p.Id == pageId);
+            var pg = store.LoadPageById(pageId);
             if (pg != null) _syncEngine.RecordPageMetadataUpserted(nbId, pg);
         }
     }
 
     public void SetPageIndentLevel(string pageId, int indentLevel)
     {
-        NotebookFileStore? store;
+        INotebookStore? store;
         lock (_storeLock) { _storeByPageId.TryGetValue(pageId, out store); }
         if (store == null) return;
         store.SetPageIndentLevel(pageId, indentLevel);
         if (_syncEngine != null && GetNotebookIdForStore(store) is string nbId)
         {
-            var pg = store.LoadNotebook().Sections.SelectMany(s => s.Pages).FirstOrDefault(p => p.Id == pageId);
+            var pg = store.LoadPageById(pageId);
             if (pg != null) _syncEngine.RecordPageMetadataUpserted(nbId, pg);
         }
     }
@@ -725,7 +1113,7 @@ public sealed class NotebookRepository
     public void SaveSectionPageOrder(IReadOnlyList<NotePage> orderedPages)
     {
         if (orderedPages.Count == 0) return;
-        NotebookFileStore? store;
+        INotebookStore? store;
         lock (_storeLock) { _storeBySectionId.TryGetValue(orderedPages[0].SectionId, out store); }
         if (store == null) return;
         store.SaveSectionPageOrder(orderedPages);
@@ -738,26 +1126,57 @@ public sealed class NotebookRepository
     public void MovePagesToSection(IReadOnlyList<NotePage> pagesToMove, string targetSectionId)
     {
         if (pagesToMove.Count == 0) return;
-        NotebookFileStore? targetStore;
+        INotebookStore? targetStore;
         lock (_storeLock)
         {
             if (!_storeBySectionId.TryGetValue(targetSectionId, out targetStore)) return;
         }
 
-        var targetNb = targetStore.LoadNotebook();
-        var targetSec = targetNb.Sections.FirstOrDefault(s => s.Id == targetSectionId);
-        int nextSort = targetSec?.Pages.Count ?? 0;
+        int nextSort = targetStore.GetNextPageSortOrder(targetSectionId);
         int baseIndent = pagesToMove[0].IndentLevel;
-        var touchedSourceStores = new HashSet<NotebookFileStore>();
+
+        // Check whether every page already lives in targetStore (same-notebook move -> instant metadata UPDATE or split section transfer)
+        bool allSameStore = true;
+        var sourceStores = new List<INotebookStore>(pagesToMove.Count);
+        lock (_storeLock)
+        {
+            for (int i = 0; i < pagesToMove.Count; i++)
+            {
+                var src = _storeByPageId.TryGetValue(pagesToMove[i].Id, out var s) ? s : targetStore;
+                sourceStores.Add(src);
+                if (!ReferenceEquals(src, targetStore))
+                {
+                    allSameStore = false;
+                }
+            }
+        }
+
+        if (allSameStore)
+        {
+            for (int i = 0; i < pagesToMove.Count; i++)
+            {
+                var page = pagesToMove[i];
+                page.SectionId = targetSectionId;
+                page.IndentLevel = Math.Clamp(page.IndentLevel - baseIndent, 0, 2);
+                page.SortOrder = nextSort + i;
+            }
+
+            targetStore.MovePagesToSectionFast(pagesToMove);
+            if (_syncEngine != null && GetNotebookIdForStore(targetStore) is string targetNbId)
+            {
+                _syncEngine.RecordPagesMetadataUpserted(targetNbId, pagesToMove);
+            }
+            return;
+        }
+
+        // Cross-notebook move: stream embedded assets and copy documents into targetStore
+        var touchedSourceStoresWithAssets = new HashSet<INotebookStore>();
+        string? dstNbId = GetNotebookIdForStore(targetStore);
 
         for (int i = 0; i < pagesToMove.Count; i++)
         {
             var page = pagesToMove[i];
-            NotebookFileStore sourceStore;
-            lock (_storeLock)
-            {
-                sourceStore = _storeByPageId.TryGetValue(page.Id, out var s) ? s : targetStore;
-            }
+            var sourceStore = sourceStores[i];
             var doc = sourceStore.LoadPageDocument(page.Id);
 
             int normalizedIndent = Math.Clamp(page.IndentLevel - baseIndent, 0, 2);
@@ -767,32 +1186,59 @@ public sealed class NotebookRepository
 
             if (!ReferenceEquals(sourceStore, targetStore))
             {
+                targetStore.InsertExistingPageWithDocument(page, doc);
+                bool hadAssets = false;
                 foreach (var pdf in doc.PdfPlacements)
                 {
                     if (!string.IsNullOrWhiteSpace(pdf.EmbeddedAssetId))
                     {
-                        sourceStore.CopyEmbeddedPdfTo(pdf.EmbeddedAssetId, targetStore);
+                        hadAssets = true;
+                        sourceStore.CopyEmbeddedPdfTo(pdf.EmbeddedAssetId, targetStore, page.Id, page.Id);
                     }
                 }
                 foreach (var img in doc.Images)
                 {
                     if (!string.IsNullOrWhiteSpace(img.EmbeddedAssetId))
                     {
-                        sourceStore.CopyEmbeddedPdfTo(img.EmbeddedAssetId, targetStore);
+                        hadAssets = true;
+                        sourceStore.CopyEmbeddedPdfTo(img.EmbeddedAssetId, targetStore, page.Id, page.Id);
                     }
                 }
                 sourceStore.DeletePage(page.Id);
-                touchedSourceStores.Add(sourceStore);
+                if (_syncEngine != null && GetNotebookIdForStore(sourceStore) is string srcNbId)
+                {
+                    _syncEngine.RecordPageDeleted(srcNbId, page.Id);
+                }
+                if (hadAssets)
+                {
+                    touchedSourceStoresWithAssets.Add(sourceStore);
+                }
+            }
+            else
+            {
+                targetStore.InsertExistingPageWithDocument(page, doc);
             }
 
-            targetStore.InsertExistingPageWithDocument(page, doc);
             lock (_storeLock)
             {
                 _storeByPageId[page.Id] = targetStore;
             }
+
+            if (_syncEngine != null && dstNbId != null)
+            {
+                if (!ReferenceEquals(sourceStore, targetStore))
+                {
+                    _syncEngine.MarkNewPageSnapshotEmpty(dstNbId, page.Id);
+                    _syncEngine.RecordPageDocumentSaved(dstNbId, doc, page);
+                }
+                else
+                {
+                    _syncEngine.RecordPageMetadataUpserted(dstNbId, page);
+                }
+            }
         }
 
-        foreach (var src in touchedSourceStores)
+        foreach (var src in touchedSourceStoresWithAssets)
         {
             src.PruneUnreferencedEmbeddedPdfs();
         }
@@ -800,98 +1246,173 @@ public sealed class NotebookRepository
 
     public void DeletePage(string pageId)
     {
-        NotebookFileStore? store;
+        DeletePages([pageId]);
+    }
+
+    public void DeletePages(IReadOnlyList<string> pageIds, bool deferAssetPrune = false)
+    {
+        if (pageIds.Count == 0) return;
+
+        var idsByStore = new Dictionary<INotebookStore, List<string>>();
         lock (_storeLock)
         {
-            _storeByPageId.TryGetValue(pageId, out store);
-            _storeByPageId.Remove(pageId);
+            foreach (var pageId in pageIds)
+            {
+                if (_storeByPageId.TryGetValue(pageId, out var store))
+                {
+                    _storeByPageId.Remove(pageId);
+                    if (!idsByStore.TryGetValue(store, out var list))
+                    {
+                        list = [];
+                        idsByStore[store] = list;
+                    }
+                    list.Add(pageId);
+                }
+            }
         }
-        if (store != null)
+
+        foreach (var (store, ids) in idsByStore)
         {
-            store.DeletePage(pageId);
-            store.PruneUnreferencedEmbeddedPdfs();
+            bool mayHaveOrphanAssets = store.PagesReferenceAnyEmbeddedAsset(ids);
+            store.DeletePages(ids);
             if (_syncEngine != null && GetNotebookIdForStore(store) is string nbId)
             {
-                _syncEngine.RecordPageDeleted(nbId, pageId);
+                foreach (var id in ids)
+                {
+                    _syncEngine.RecordPageDeleted(nbId, id);
+                }
+            }
+            if (mayHaveOrphanAssets)
+            {
+                if (deferAssetPrune)
+                {
+                    var capturedStore = store;
+                    _ = Task.Run(() =>
+                    {
+                        try { capturedStore.PruneUnreferencedEmbeddedPdfs(); } catch { }
+                    });
+                }
+                else
+                {
+                    store.PruneUnreferencedEmbeddedPdfs();
+                }
             }
         }
     }
 
     public NotePage DuplicatePage(string sourcePageId, string targetSectionId, string newTitle, int indentLevel = 0)
     {
-        NotebookFileStore sourceStore;
-        NotebookFileStore targetStore;
-        lock (_storeLock)
-        {
-            sourceStore = _storeByPageId[sourcePageId];
-            targetStore = _storeBySectionId[targetSectionId];
-        }
-
-        var copyPage = targetStore.CreatePage(targetSectionId, newTitle);
-        copyPage.IndentLevel = Math.Clamp(indentLevel, 0, 2);
-        targetStore.SetPageIndentLevel(copyPage.Id, copyPage.IndentLevel);
-        lock (_storeLock)
-        {
-            _storeByPageId[copyPage.Id] = targetStore;
-        }
-
-        var sourceDoc = sourceStore.LoadPageDocument(sourcePageId);
-        string json = JsonSerializer.Serialize(sourceDoc, JsonOptions);
-        var clonedDoc = JsonSerializer.Deserialize<PageDocument>(json, JsonOptions) ?? new PageDocument();
-        clonedDoc.PageId = copyPage.Id;
-        foreach (var s in clonedDoc.Strokes) s.Id = Guid.NewGuid().ToString("N");
-        foreach (var n in clonedDoc.TextNotes) n.Id = Guid.NewGuid().ToString("N");
-        foreach (var p in clonedDoc.PdfPlacements)
-        {
-            p.Id = Guid.NewGuid().ToString("N");
-            if (!ReferenceEquals(sourceStore, targetStore) && !string.IsNullOrWhiteSpace(p.EmbeddedAssetId))
-            {
-                sourceStore.CopyEmbeddedPdfTo(p.EmbeddedAssetId, targetStore);
-            }
-        }
-        foreach (var img in clonedDoc.Images)
-        {
-            img.Id = Guid.NewGuid().ToString("N");
-            if (!ReferenceEquals(sourceStore, targetStore) && !string.IsNullOrWhiteSpace(img.EmbeddedAssetId))
-            {
-                sourceStore.CopyEmbeddedPdfTo(img.EmbeddedAssetId, targetStore);
-            }
-        }
-        foreach (var eq in clonedDoc.Equations) eq.Id = Guid.NewGuid().ToString("N");
-        foreach (var lnk in clonedDoc.Links) lnk.Id = Guid.NewGuid().ToString("N");
-
-        targetStore.SavePageDocument(clonedDoc);
-        if (_syncEngine != null && GetNotebookIdForStore(targetStore) is string targetNbId)
-        {
-            _syncEngine.RecordPageDocumentSaved(targetNbId, clonedDoc, copyPage);
-        }
-        return copyPage;
+        return DuplicatePages([(sourcePageId, newTitle, indentLevel)], targetSectionId)[0];
     }
 
-    public PageDocument LoadPageDocument(string pageId)
+    public List<NotePage> DuplicatePages(
+        IReadOnlyList<(string SourcePageId, string NewTitle, int IndentLevel)> items,
+        string targetSectionId)
     {
-        NotebookFileStore? store;
+        var results = new List<NotePage>(items.Count);
+        if (items.Count == 0) return results;
+
+        INotebookStore targetStore;
+        lock (_storeLock)
+        {
+            targetStore = _storeBySectionId[targetSectionId];
+        }
+        string? targetNbId = GetNotebookIdForStore(targetStore);
+        var copiedAssets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (sourcePageId, newTitle, indentLevel) in items)
+        {
+            INotebookStore sourceStore;
+            lock (_storeLock)
+            {
+                if (!_storeByPageId.TryGetValue(sourcePageId, out sourceStore!)) continue;
+            }
+
+            // LoadPageDocument already returns a freshly deserialized PageDocument instance —
+            // no need for a redundant JsonSerializer.Serialize + Deserialize round-trip!
+            var clonedDoc = sourceStore.LoadPageDocument(sourcePageId);
+            foreach (var s in clonedDoc.Strokes) s.Id = Guid.NewGuid().ToString("N");
+            foreach (var n in clonedDoc.TextNotes) n.Id = Guid.NewGuid().ToString("N");
+            foreach (var p in clonedDoc.PdfPlacements) p.Id = Guid.NewGuid().ToString("N");
+            foreach (var img in clonedDoc.Images) img.Id = Guid.NewGuid().ToString("N");
+            foreach (var eq in clonedDoc.Equations) eq.Id = Guid.NewGuid().ToString("N");
+            foreach (var lnk in clonedDoc.Links) lnk.Id = Guid.NewGuid().ToString("N");
+            foreach (var td in clonedDoc.TodoLists) td.Id = Guid.NewGuid().ToString("N");
+            foreach (var sw in clonedDoc.Stopwatches) sw.Id = Guid.NewGuid().ToString("N");
+            foreach (var swr in clonedDoc.StopwatchResults) swr.Id = Guid.NewGuid().ToString("N");
+
+            var copyPage = targetStore.CreatePageWithDocument(targetSectionId, newTitle, clonedDoc, indentLevel);
+            lock (_storeLock)
+            {
+                _storeByPageId[copyPage.Id] = targetStore;
+            }
+
+            // Copy referenced PDFs/images when moving across notebooks OR across sections of a split notebook
+            bool needsAssetCopy = !ReferenceEquals(sourceStore, targetStore) || targetStore.IsSplitFormat;
+            if (needsAssetCopy)
+            {
+                foreach (var p in clonedDoc.PdfPlacements)
+                {
+                    if (!string.IsNullOrWhiteSpace(p.EmbeddedAssetId) && copiedAssets.Add($"{copyPage.SectionId}:{p.EmbeddedAssetId}"))
+                    {
+                        sourceStore.CopyEmbeddedPdfTo(p.EmbeddedAssetId, targetStore, sourcePageId, copyPage.Id);
+                    }
+                }
+                foreach (var img in clonedDoc.Images)
+                {
+                    if (!string.IsNullOrWhiteSpace(img.EmbeddedAssetId) && copiedAssets.Add($"{copyPage.SectionId}:{img.EmbeddedAssetId}"))
+                    {
+                        sourceStore.CopyEmbeddedPdfTo(img.EmbeddedAssetId, targetStore, sourcePageId, copyPage.Id);
+                    }
+                }
+            }
+
+            if (_syncEngine != null && targetNbId != null)
+            {
+                _syncEngine.MarkNewPageSnapshotEmpty(targetNbId, copyPage.Id);
+                _syncEngine.RecordPageDocumentSaved(targetNbId, clonedDoc, copyPage);
+            }
+
+            results.Add(copyPage);
+        }
+
+        return results;
+    }
+
+    public PageDocument LoadPageDocument(string pageId, bool seedSyncSnapshot = true)
+    {
+        INotebookStore? store;
         lock (_storeLock)
         {
             _storeByPageId.TryGetValue(pageId, out store);
         }
         if (store != null)
         {
-            return store.LoadPageDocument(pageId);
+            var doc = store.LoadPageDocument(pageId);
+            if (seedSyncSnapshot && _syncEngine != null && GetNotebookIdForStore(store) is string nbId)
+            {
+                _syncEngine.SeedPageSnapshotIfMissing(nbId, pageId, doc);
+            }
+            return doc;
         }
         return new PageDocument { PageId = pageId };
     }
 
     public void SavePageDocument(PageDocument document)
     {
-        NotebookFileStore? store;
+        INotebookStore? store;
         lock (_storeLock)
         {
             _storeByPageId.TryGetValue(document.PageId, out store);
         }
         if (store == null) return;
+        string? nbId = _syncEngine != null ? GetNotebookIdForStore(store) : null;
+        if (_syncEngine != null && nbId != null)
+        {
+            _syncEngine.EnsurePageSnapshotSeeded(nbId, document.PageId);
+        }
         store.SavePageDocument(document);
-        if (_syncEngine != null && GetNotebookIdForStore(store) is string nbId)
+        if (_syncEngine != null && nbId != null)
         {
             _syncEngine.RecordPageDocumentSaved(nbId, document);
         }
@@ -908,7 +1429,7 @@ public sealed class NotebookRepository
         foreach (var res in results)
         {
             if (!res.HierarchyChanged) continue;
-            NotebookFileStore? store;
+            INotebookStore? store;
             lock (_storeLock)
             {
                 _storeByNotebookId.TryGetValue(res.NotebookId, out store);
@@ -937,16 +1458,16 @@ public sealed class NotebookRepository
 
     public string? EmbedPdfForPage(string pageId, string sourceFilePath)
     {
-        NotebookFileStore? store;
+        INotebookStore? store;
         lock (_storeLock)
         {
             _storeByPageId.TryGetValue(pageId, out store);
         }
-        string? assetId = store?.EmbedPdfFromFile(sourceFilePath);
+        string? assetId = store?.EmbedPdfFromFile(sourceFilePath, pageId);
         if (!string.IsNullOrWhiteSpace(assetId) && store != null && _syncEngine != null &&
             GetNotebookIdForStore(store) is string nbId)
         {
-            var bytes = store.TryReadEmbeddedBytes(assetId);
+            var bytes = store.TryReadEmbeddedBytes(assetId, pageId);
             if (bytes is { Length: > 0 })
             {
                 _syncEngine.RecordAssetEmbedded(nbId, assetId, bytes);
@@ -957,12 +1478,12 @@ public sealed class NotebookRepository
 
     public string? EmbedImageBytesForPage(string pageId, byte[] imageBytes, string fileName = "image.png")
     {
-        NotebookFileStore? store;
+        INotebookStore? store;
         lock (_storeLock)
         {
             _storeByPageId.TryGetValue(pageId, out store);
         }
-        string? assetId = store?.EmbedBytes(imageBytes, fileName);
+        string? assetId = store?.EmbedBytes(imageBytes, fileName, pageId);
         if (!string.IsNullOrWhiteSpace(assetId) && store != null && _syncEngine != null &&
             GetNotebookIdForStore(store) is string nbId)
         {
@@ -975,8 +1496,8 @@ public sealed class NotebookRepository
     {
         if (string.IsNullOrWhiteSpace(assetId)) return null;
 
-        NotebookFileStore? preferred = null;
-        List<NotebookFileStore> allStores;
+        INotebookStore? preferred = null;
+        List<INotebookStore> allStores;
         lock (_storeLock)
         {
             if (!string.IsNullOrWhiteSpace(preferredPageId))
@@ -988,14 +1509,14 @@ public sealed class NotebookRepository
 
         if (preferred != null)
         {
-            var bytes = preferred.TryReadEmbeddedBytes(assetId);
+            var bytes = preferred.TryReadEmbeddedBytes(assetId, preferredPageId);
             if (bytes != null) return bytes;
         }
 
         foreach (var store in allStores)
         {
             if (ReferenceEquals(store, preferred)) continue;
-            var bytes = store.TryReadEmbeddedBytes(assetId);
+            var bytes = store.TryReadEmbeddedBytes(assetId, preferredPageId);
             if (bytes != null) return bytes;
         }
 
@@ -1016,8 +1537,8 @@ public sealed class NotebookRepository
 
         string cachePath = Path.Combine(PdfCacheDirectory, $"{safeName}.pdf");
 
-        NotebookFileStore? preferred = null;
-        List<NotebookFileStore> allStores;
+        INotebookStore? preferred = null;
+        List<INotebookStore> allStores;
         lock (_storeLock)
         {
             if (!string.IsNullOrWhiteSpace(preferredPageId))
@@ -1027,7 +1548,7 @@ public sealed class NotebookRepository
             allStores = _storeByNotebookId.Values.Distinct().ToList();
         }
 
-        if (preferred != null && preferred.TryExtractEmbeddedPdfToFile(assetId, cachePath))
+        if (preferred != null && preferred.TryExtractEmbeddedPdfToFile(assetId, cachePath, preferredPageId))
         {
             return cachePath;
         }
@@ -1035,7 +1556,7 @@ public sealed class NotebookRepository
         foreach (var store in allStores)
         {
             if (ReferenceEquals(store, preferred)) continue;
-            if (store.TryExtractEmbeddedPdfToFile(assetId, cachePath))
+            if (store.TryExtractEmbeddedPdfToFile(assetId, cachePath, preferredPageId))
             {
                 return cachePath;
             }
@@ -1126,7 +1647,7 @@ public sealed class NotebookRepository
 
                 progress?.Report((processed, totalPages, $"Exporting \"{srcPage.Title}\"..."));
 
-                NotebookFileStore? sourceStore;
+                INotebookStore? sourceStore;
                 lock (_storeLock)
                 {
                     _storeByPageId.TryGetValue(srcPage.Id, out sourceStore);
@@ -1141,7 +1662,7 @@ public sealed class NotebookRepository
                 {
                     if (!string.IsNullOrWhiteSpace(pdf.EmbeddedAssetId) && sourceStore != null)
                     {
-                        sourceStore.CopyEmbeddedPdfTo(pdf.EmbeddedAssetId, exportStore);
+                        sourceStore.CopyEmbeddedPdfTo(pdf.EmbeddedAssetId, exportStore, srcPage.Id, dstPage.Id);
                     }
                     else if (string.IsNullOrWhiteSpace(pdf.EmbeddedAssetId) &&
                              !string.IsNullOrWhiteSpace(pdf.FilePath) &&
@@ -1154,7 +1675,7 @@ public sealed class NotebookRepository
                 {
                     if (!string.IsNullOrWhiteSpace(img.EmbeddedAssetId) && sourceStore != null)
                     {
-                        sourceStore.CopyEmbeddedPdfTo(img.EmbeddedAssetId, exportStore);
+                        sourceStore.CopyEmbeddedPdfTo(img.EmbeddedAssetId, exportStore, srcPage.Id, dstPage.Id);
                     }
                 }
 
@@ -1169,7 +1690,7 @@ public sealed class NotebookRepository
 
     public NotesFileInfo InspectNotesFile(string notesFilePath)
     {
-        var store = new NotebookFileStore(notesFilePath);
+        var store = OpenNotebookStore(notesFilePath);
         var nb = store.LoadNotebook();
         var scope = store.GetExportScope();
         return new NotesFileInfo(nb, scope, notesFilePath);
@@ -1181,7 +1702,7 @@ public sealed class NotebookRepository
     /// </summary>
     public List<NotePage> ImportPagesFromNotesFile(string notesFilePath, string targetSectionId, string? targetNotebookId = null)
     {
-        NotebookFileStore? targetStore = null;
+        INotebookStore? targetStore = null;
         lock (_storeLock)
         {
             if (!string.IsNullOrWhiteSpace(targetNotebookId))
@@ -1196,7 +1717,7 @@ public sealed class NotebookRepository
             throw new InvalidOperationException("Target notebook or section could not be found.");
         }
 
-        var sourceStore = new NotebookFileStore(notesFilePath);
+        var sourceStore = OpenNotebookStore(notesFilePath);
         var sourceNb = sourceStore.LoadNotebook();
         var targetNb = targetStore.LoadNotebook();
 
@@ -1212,7 +1733,7 @@ public sealed class NotebookRepository
             }
         }
         string resolvedSectionId = targetSec.Id;
-        int nextSort = targetSec.Pages.Count;
+        int nextSort = targetStore.GetNextPageSortOrder(resolvedSectionId);
 
         var imported = new List<NotePage>();
         var allSourcePages = sourceNb.Sections.SelectMany(s => s.Pages).ToList();
@@ -1229,6 +1750,7 @@ public sealed class NotebookRepository
         }).ToList();
         PageHierarchyService.NormalizeHierarchy(normalized);
 
+        string? syncNbId = GetNotebookIdForStore(targetStore);
         for (int i = 0; i < allSourcePages.Count; i++)
         {
             var srcPage = allSourcePages[i];
@@ -1240,25 +1762,30 @@ public sealed class NotebookRepository
             var clonedDoc = JsonSerializer.Deserialize<PageDocument>(json, JsonOptions) ?? new PageDocument();
             clonedDoc.PageId = dstPage.Id;
 
+            targetStore.InsertExistingPageWithDocument(dstPage, clonedDoc);
             foreach (var pdf in clonedDoc.PdfPlacements)
             {
                 if (!string.IsNullOrWhiteSpace(pdf.EmbeddedAssetId))
                 {
-                    sourceStore.CopyEmbeddedPdfTo(pdf.EmbeddedAssetId, targetStore);
+                    sourceStore.CopyEmbeddedPdfTo(pdf.EmbeddedAssetId, targetStore, srcPage.Id, dstPage.Id);
                 }
             }
             foreach (var img in clonedDoc.Images)
             {
                 if (!string.IsNullOrWhiteSpace(img.EmbeddedAssetId))
                 {
-                    sourceStore.CopyEmbeddedPdfTo(img.EmbeddedAssetId, targetStore);
+                    sourceStore.CopyEmbeddedPdfTo(img.EmbeddedAssetId, targetStore, srcPage.Id, dstPage.Id);
                 }
             }
 
-            targetStore.InsertExistingPageWithDocument(dstPage, clonedDoc);
             lock (_storeLock)
             {
                 _storeByPageId[dstPage.Id] = targetStore;
+            }
+            if (_syncEngine != null && !string.IsNullOrWhiteSpace(syncNbId))
+            {
+                _syncEngine.MarkNewPageSnapshotEmpty(syncNbId, dstPage.Id);
+                _syncEngine.RecordPageDocumentSaved(syncNbId, clonedDoc, dstPage);
             }
             imported.Add(dstPage);
         }
@@ -1271,13 +1798,13 @@ public sealed class NotebookRepository
     /// </summary>
     public List<Section> ImportSectionsFromNotesFile(string notesFilePath, string targetNotebookId)
     {
-        NotebookFileStore targetStore;
+        INotebookStore targetStore;
         lock (_storeLock)
         {
             targetStore = _storeByNotebookId[targetNotebookId];
         }
 
-        var sourceStore = new NotebookFileStore(notesFilePath);
+        var sourceStore = OpenNotebookStore(notesFilePath);
         var sourceNb = sourceStore.LoadNotebook();
         var targetNb = targetStore.LoadNotebook();
         int nextSecSort = targetNb.Sections.Count;
@@ -1323,22 +1850,22 @@ public sealed class NotebookRepository
                 var clonedDoc = JsonSerializer.Deserialize<PageDocument>(json, JsonOptions) ?? new PageDocument();
                 clonedDoc.PageId = dstPage.Id;
 
+                targetStore.InsertExistingPageWithDocument(dstPage, clonedDoc);
                 foreach (var pdf in clonedDoc.PdfPlacements)
                 {
                     if (!string.IsNullOrWhiteSpace(pdf.EmbeddedAssetId))
                     {
-                        sourceStore.CopyEmbeddedPdfTo(pdf.EmbeddedAssetId, targetStore);
+                        sourceStore.CopyEmbeddedPdfTo(pdf.EmbeddedAssetId, targetStore, srcPage.Id, dstPage.Id);
                     }
                 }
                 foreach (var img in clonedDoc.Images)
                 {
                     if (!string.IsNullOrWhiteSpace(img.EmbeddedAssetId))
                     {
-                        sourceStore.CopyEmbeddedPdfTo(img.EmbeddedAssetId, targetStore);
+                        sourceStore.CopyEmbeddedPdfTo(img.EmbeddedAssetId, targetStore, srcPage.Id, dstPage.Id);
                     }
                 }
 
-                targetStore.InsertExistingPageWithDocument(dstPage, clonedDoc);
                 lock (_storeLock)
                 {
                     _storeByPageId[dstPage.Id] = targetStore;

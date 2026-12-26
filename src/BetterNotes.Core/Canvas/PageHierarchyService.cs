@@ -11,17 +11,40 @@ public static class PageHierarchyService
     public const int MaxIndentLevel = 2;
 
     /// <summary>
-    /// Ensures valid OneNote hierarchy invariants:
+    /// Ensures valid OneNote hierarchy invariants while preserving sibling groups:
     /// - Index 0 always has IndentLevel == 0.
-    /// - Every page i > 0 has IndentLevel clamped to [0, min(MaxIndentLevel, pages[i-1].IndentLevel + 1)].
+    /// - Every page i > 0 has IndentLevel clamped to [0, min(MaxIndentLevel, parentNormalized + 1)]
+    ///   using an ancestor outline stack so skipping a level (e.g. OneNote [0, 2, 2, 2]) normalizes
+    ///   cleanly to [0, 1, 1, 1] instead of falsely nesting later siblings under the first item.
     /// - SortOrder matches sequential list index.
     /// </summary>
     public static void NormalizeHierarchy(IList<NotePage> pages)
     {
+        var stack = new List<(int Raw, int Normalized)>(4);
         for (int i = 0; i < pages.Count; i++)
         {
-            int maxAllowed = i == 0 ? 0 : Math.Min(MaxIndentLevel, pages[i - 1].IndentLevel + 1);
-            pages[i].IndentLevel = Math.Clamp(pages[i].IndentLevel, 0, maxAllowed);
+            int raw = Math.Max(0, pages[i].IndentLevel);
+            int norm;
+            if (i == 0 || raw == 0)
+            {
+                stack.Clear();
+                norm = 0;
+                stack.Add((raw, 0));
+            }
+            else
+            {
+                while (stack.Count > 0 && stack[^1].Raw >= raw)
+                {
+                    stack.RemoveAt(stack.Count - 1);
+                }
+
+                norm = stack.Count == 0
+                    ? 0
+                    : Math.Min(MaxIndentLevel, stack[^1].Normalized + 1);
+                stack.Add((raw, norm));
+            }
+
+            pages[i].IndentLevel = norm;
             pages[i].SortOrder = i;
         }
     }

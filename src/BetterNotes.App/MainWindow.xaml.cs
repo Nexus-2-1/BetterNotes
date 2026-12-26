@@ -11,11 +11,13 @@ using System.Windows.Threading;
 using BetterNotes.App.Controls;
 using BetterNotes.App.Import;
 using BetterNotes.App.Rendering;
+using BetterNotes.App.Search;
 using BetterNotes.App.Services;
 using BetterNotes.App.Theming;
 using BetterNotes.Core.Canvas;
 using BetterNotes.Core.Import;
 using BetterNotes.Core.Models;
+using BetterNotes.Core.Search;
 using BetterNotes.Core.Storage;
 using Microsoft.Win32;
 using SkiaSharp;
@@ -31,8 +33,10 @@ public partial class MainWindow : Window
     ];
 
     private readonly NotebookRepository _repository;
+    private readonly SearchIndexStore _searchIndexStore;
     private readonly PdfRenderService _pdfService;
     private readonly PdfTextService _pdfTextService;
+    private readonly NotebookSearchEngine _searchEngine;
     private readonly HandwritingSearchService _handwritingSearchService = new();
     private HandwritingStyleProfile _handwritingStyleProfile = new();
     private readonly string _handwritingStyleProfilePath;
@@ -40,9 +44,12 @@ public partial class MainWindow : Window
     private readonly string _tokenMeansBankPath;
     private readonly InfiniteCanvasControl _canvas;
     private readonly CanvasWidgetsLayer _widgetsLayer;
+    private Point? _lastCanvasClickWorld;
     private readonly RichTextFormatBar _richTextFormatBar;
     private readonly DispatcherTimer _autoSaveTimer;
     private readonly DispatcherTimer _searchDebounceTimer;
+    private readonly DispatcherTimer _searchResultsRefreshTimer;
+    private readonly DispatcherTimer _liveInkIndexTimer;
     private readonly DispatcherTimer _syncPollTimer;
     private readonly DispatcherTimer _autoBeautifyTimer;
     private readonly List<string> _pendingAutoBeautifyStrokeIds = [];
@@ -50,12 +57,15 @@ public partial class MainWindow : Window
     private bool _isAutoBeautifying;
     private bool _isSyncPolling;
     private bool _hasFlushedOnShutdown;
-    private CancellationTokenSource? _searchCts;
-    private readonly Dictionary<string, int> _pdfSearchPageMatchCounts = new();
+    private long _activeSearchGen;
+    private SearchStatusUpdate? _lastSearchStatus;
+    private readonly Dictionary<string, PageSearchSummary> _searchPageSummaries = new(StringComparer.Ordinal);
+    private bool _currentPageSearchFinished = true;
     private AppSettings _appSettings = new();
     private SettingsPageView? _settingsView;
 
     private List<Notebook> _notebooks = [];
+    private readonly Dictionary<string, (string FilePath, int SortOrder)> _deferredNotebookLinks = new(StringComparer.Ordinal);
     private readonly HashSet<string> _collapsedNotebookIds = [];
     private readonly HashSet<string> _collapsedPageIds = [];
     private List<DrawingToolPreset> _drawingTools = [];
@@ -102,13 +112,58 @@ public partial class MainWindow : Window
     }
 
     // Drag-and-drop state for the pages list (separate gestures: horizontal left/right indent OR vertical/cross-section move)
+    private sealed record TouchPageDropTarget(
+        Grid RowHost,
+        Border RowBorder,
+        Brush NormalBorder,
+        NotePage Page,
+        int DisplayIndex,
+        Border TopLine,
+        Border BottomLine,
+        bool AllowDragReorder,
+        IReadOnlyList<NotePage>? DisplayPages,
+        bool IsCutPending);
+    private sealed record TouchSectionDropTarget(FrameworkElement Host, Border HighlightBorder, Brush RestoreBorder, Notebook Nb, Section Sec, bool IsTopTab);
+
     private Point _pageDragStartPoint;
     private NotePage? _pageDragCandidate;
     private PageDragMode _pageDragMode = PageDragMode.None;
     private bool _suppressNextPageClick;
+    private bool _pageDragIsStylusOrTouch;
+    private bool _pageLongPressArmed;
+    private DispatcherTimer? _pageLongPressTimer;
+    private Border? _pageLongPressBorder;
+    private Brush? _pageLongPressRestoreBorderBrush;
+    private uint? _activeNativePagePointerId;
+    private TouchPageDropTarget? _activeNativePageDragSource;
+    private readonly List<TouchPageDropTarget> _touchPageDropTargets = [];
+    private readonly List<TouchSectionDropTarget> _touchSectionDropTargets = [];
+    private TouchPageDropTarget? _activeTouchPageDrop;
+    private bool _activeTouchPageInsertBefore;
+    private TouchSectionDropTarget? _activeTouchSectionDrop;
+    private CancellationTokenSource? _saveLastOpenedCts;
 
-    // In-app clipboard for Copy / Cut / Paste of pages
-    private (string SourcePageId, string SourceSectionId, string SourceTitle, bool IsCut)? _pageClipboard;
+    // Section drag-and-drop reordering state (works in both side list and top tabs)
+    private Point _sectionDragStartPoint;
+    private (string NotebookId, string SectionId)? _sectionDragCandidate;
+    private bool _sectionDragIsStylusOrTouch;
+    private bool _sectionLongPressArmed;
+    private DispatcherTimer? _sectionLongPressTimer;
+    private bool _suppressNextSectionClick;
+
+    // Active search scope (Page / Section / Notebook)
+    private SearchScope _searchScope = SearchScope.Page;
+
+    // In-app clipboard for multi-page Copy / Cut / Paste
+    private sealed record PageClipboardEntry(string SourcePageId, string SourceSectionId, string SourceTitle, int IndentLevel);
+    private sealed record PageClipboardBatch(List<PageClipboardEntry> Entries, bool IsCut);
+    private PageClipboardBatch? _pageClipboard;
+
+    // Multi-page selection state (Ctrl+Click, Shift+Click, Ctrl+A)
+    private readonly HashSet<string> _selectedPageIds = new(StringComparer.Ordinal);
+    private string? _pageSelectionAnchorId;
+    private List<NotePage> _lastVisiblePages = [];
+    private bool _isPageOperationBusy;
 
     private Notebook? _currentNotebook;
     private Section? _currentSection;
@@ -153,8 +208,13 @@ public partial class MainWindow : Window
             });
         }
         ThemeManager.ApplyTheme(_appSettings.ThemeId);
+        _searchIndexStore = new SearchIndexStore(Path.Combine(dbFolder, "search_index.db"));
         _pdfService = new PdfRenderService(assetId => _repository.EnsureEmbeddedPdfCached(assetId, _currentPage?.Id));
-        _pdfTextService = new PdfTextService(assetId => _repository.EnsureEmbeddedPdfCached(assetId, _currentPage?.Id));
+        _pdfTextService = new PdfTextService(
+            assetId => _repository.EnsureEmbeddedPdfCached(assetId, _currentPage?.Id),
+            _searchIndexStore);
+        _searchEngine = new NotebookSearchEngine(_repository, _pdfTextService, _searchIndexStore);
+        WireSearchEngineEvents();
         CanvasRenderer.EmbeddedImageBytesResolver = assetId => _repository.ReadEmbeddedAssetBytes(assetId, _currentPage?.Id);
 
         _canvas = new InfiniteCanvasControl(_pdfService, _pdfTextService)
@@ -208,7 +268,21 @@ public partial class MainWindow : Window
         {
             if (_currentPage != null)
             {
+                if (_widgetsLayer?.CanPasteWidgetFromClipboard() == true && _widgetsLayer.PasteWidgetFromClipboard(_lastCanvasClickWorld))
+                {
+                    return;
+                }
                 _canvas.PasteFromClipboard((bytes, name) => _repository.EmbedImageBytesForPage(_currentPage.Id, bytes, name), plainTextOnly: false);
+            }
+        };
+        _canvas.PreviewMouseDown += (_, e) =>
+        {
+            var pt = e.GetPosition(_canvas);
+            if (_widgetsLayer?.HitTestPoint(_canvas, pt) != true)
+            {
+                _widgetsLayer?.ClearSelection();
+                var (wx, wy) = _canvas.Camera.ScreenToWorld(pt.X, pt.Y);
+                _lastCanvasClickWorld = new Point(wx, wy);
             }
         };
         CanvasHost.Children.Add(_canvas);
@@ -244,11 +318,20 @@ public partial class MainWindow : Window
         PreviewDragOver += MainWindow_PreviewDragOver;
         PreviewDrop += MainWindow_PreviewDrop;
 
-        // Invoke Windows touch keyboard when tapping Page Title or Search with touch or pen
-        TxtPageTitle.PreviewTouchDown += (_, _) =>
-            Dispatcher.BeginInvoke(TouchKeyboardHelper.TryShowTouchKeyboard, DispatcherPriority.Input);
-        TxtPageTitle.PreviewStylusDown += (_, _) =>
-            Dispatcher.BeginInvoke(TouchKeyboardHelper.TryShowTouchKeyboard, DispatcherPriority.Input);
+        TxtSearchPages.GotKeyboardFocus += (_, _) => _canvas.RestorePointerCursorIfHidden();
+        PreviewMouseMove += (_, e) =>
+        {
+            if (e.StylusDevice == null)
+            {
+                _canvas.RestorePointerCursorIfHidden();
+            }
+        };
+
+        // Focus, position caret, and invoke Windows touch keyboard when tapping Page Title or Search with touch or pen
+        TxtPageTitle.PreviewTouchDown += (_, e) =>
+            FocusPageTitleAtPoint(e.GetTouchPoint(TxtPageTitle).Position, showTouchKeyboard: true);
+        TxtPageTitle.PreviewStylusDown += (_, e) =>
+            FocusPageTitleAtPoint(e.GetPosition(TxtPageTitle), showTouchKeyboard: true);
         TxtSearchPages.PreviewTouchDown += (_, _) =>
             Dispatcher.BeginInvoke(TouchKeyboardHelper.TryShowTouchKeyboard, DispatcherPriority.Input);
         TxtSearchPages.PreviewStylusDown += (_, _) =>
@@ -260,6 +343,7 @@ public partial class MainWindow : Window
             {
                 source.AddHook(WindowMessageHook);
             }
+            Program.StartUiHangWatchdog(Dispatcher);
         };
 
         _autoSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1100) };
@@ -273,11 +357,31 @@ public partial class MainWindow : Window
             SaveCurrentPageNow(commitTextEdit: false);
         };
 
-        _searchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
+        // Split debounce: 0 ms for >= 3 chars (instant FTS5 trigram), 55 ms for 1-2 chars
+        _searchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(55) };
         _searchDebounceTimer.Tick += (_, _) =>
         {
             _searchDebounceTimer.Stop();
-            _ = ExecutePdfSearchAsync(TxtSearchPages.Text?.Trim() ?? string.Empty);
+            LaunchSearchFromUi(TxtSearchPages.Text?.Trim() ?? string.Empty);
+        };
+
+        _searchResultsRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        _searchResultsRefreshTimer.Tick += (_, _) =>
+        {
+            _searchResultsRefreshTimer.Stop();
+            if (_searchScope != SearchScope.Page && !string.IsNullOrWhiteSpace(TxtSearchPages.Text))
+            {
+                RebuildPagesList();
+            }
+        };
+
+        // Live incremental handwriting transcription ~1.2s after pen-up (coalesced latest-state-wins per PageId)
+        _liveInkIndexTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1200) };
+        _liveInkIndexTimer.Tick += (_, _) =>
+        {
+            if (_canvas.IsActivelyInteracting) return;
+            _liveInkIndexTimer.Stop();
+            QueueLiveInkIndexForCurrentPage();
         };
 
         _syncPollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
@@ -300,7 +404,6 @@ public partial class MainWindow : Window
         InitRibbonActionIcons();
         InitPageListHeaderVisuals();
         LoadDrawingToolGallery();
-        LoadInitialData();
         ApplyNavigationLayout();
 
         App.ExternalNotesFileReceived += OnExternalNotesFileReceived;
@@ -322,6 +425,11 @@ public partial class MainWindow : Window
                 HandleExternalNotesFile(file, forceImportDialog: false);
             }
         };
+    }
+
+    internal async Task InitializeForStartupAsync(Action<double, string>? reportProgress = null)
+    {
+        await LoadInitialDataAsync(reportProgress);
     }
 
     private void OnExternalNotesFileReceived(string filePath)
@@ -411,6 +519,7 @@ public partial class MainWindow : Window
                     _canvas.LockPanToSingleAxis = _appSettings.LockPanToSingleAxis;
                     if (!_appSettings.EnableHandwritingSearch)
                     {
+                        _searchEngine.ClearInkCache();
                         _handwritingSearchService.ClearCache();
                     }
                     ApplyNavigationLayout();
@@ -427,7 +536,7 @@ public partial class MainWindow : Window
                     string activeQ = TxtSearchPages.Text?.Trim() ?? string.Empty;
                     if (!string.IsNullOrEmpty(activeQ))
                     {
-                        _ = ExecutePdfSearchAsync(activeQ);
+                        LaunchSearchFromUi(activeQ);
                     }
                 },
                 onApplyDefaultsToCurrentPage: () =>
@@ -445,7 +554,7 @@ public partial class MainWindow : Window
                     var dlg = new RgbaColorPickerWindow(initialArgb) { Owner = this };
                     return dlg.ShowDialog() == true ? dlg.SelectedArgb : null;
                 },
-                getRecognizerStatus: () => _handwritingSearchService.GetActiveRecognizerSummary(),
+                getRecognizerStatus: () => _searchEngine.GetActiveRecognizerSummary(),
                 getStyleProfileSummary: () => _tokenMeansBank.SummaryText,
                 onResetStyleProfile: () =>
                 {
@@ -729,19 +838,511 @@ public partial class MainWindow : Window
             return nint.Zero;
         }
 
-        // If the user taps a ribbon/toolbar button with their Pen (outside the canvas) right after
-        // panning with Touch, immediately switch ActiveDevice to Pen before the button Click fires
-        // so tapping a Pen/Marker/Shape/Select button with the Pen never overwrites Touch's Pan action.
+        if (!hasOpenPopup && TryHandleNativePageListPointerMessage(msg, wParam))
+        {
+            handled = true;
+            return nint.Zero;
+        }
+
+        // If the user taps a ribbon/toolbar button or Page Title with Pen/Touch (outside the canvas),
+        // switch ActiveDevice appropriately and explicitly focus TxtPageTitle when tapped in Select/Pan/Text mode.
         if (msg == NativePointerInput.WM_POINTERDOWN)
         {
             uint pointerId = NativePointerInput.ExtractPointerId(wParam);
-            if (NativePointerInput.GetPointerType(pointerId, out uint ptrType) &&
-                ptrType == NativePointerInput.PT_PEN)
+            if (NativePointerInput.GetPointerType(pointerId, out uint ptrType))
             {
-                OnCanvasInputDeviceActivated(InputDeviceKind.Pen, null);
+                if (ptrType == NativePointerInput.PT_PEN)
+                {
+                    OnCanvasInputDeviceActivated(InputDeviceKind.Pen, null);
+                }
+
+                if ((ptrType == NativePointerInput.PT_PEN || ptrType == NativePointerInput.PT_TOUCH) &&
+                    TxtPageTitle.Visibility == Visibility.Visible &&
+                    NativePointerInput.GetPointerInfo(pointerId, out var ptrInfo))
+                {
+                    var dev = ptrType == NativePointerInput.PT_PEN ? InputDeviceKind.Pen : InputDeviceKind.Touch;
+                    var devTool = _deviceToolState.GetSelection(dev).Tool;
+                    if (devTool is CanvasTool.Select or CanvasTool.Pan or CanvasTool.Text || TxtPageTitle.IsKeyboardFocused)
+                    {
+                        try
+                        {
+                            var screenPt = new Point(ptrInfo.ptPixelLocation.X, ptrInfo.ptPixelLocation.Y);
+                            var ptInTitle = TxtPageTitle.PointFromScreen(screenPt);
+                            if (ptInTitle.X >= -6 && ptInTitle.Y >= -6 &&
+                                ptInTitle.X <= TxtPageTitle.ActualWidth + 6 &&
+                                ptInTitle.Y <= TxtPageTitle.ActualHeight + 6)
+                            {
+                                var capturedPt = ptInTitle;
+                                Dispatcher.BeginInvoke(() => FocusPageTitleAtPoint(capturedPt, showTouchKeyboard: true), DispatcherPriority.Input);
+                            }
+                        }
+                        catch { }
+                    }
+                }
             }
         }
         return nint.Zero;
+    }
+
+    /// <summary>
+    /// Handles Touch and Pen long-press (~380 ms) page reordering, horizontal indent/outdent,
+    /// and cross-section moves directly via native Win32 WM_POINTER messages so WPF ScrollViewer
+    /// manipulation and Win32 OLE DoDragDrop can never hijack or break touch/pen dragging.
+    /// </summary>
+    private bool TryHandleNativePageListPointerMessage(int msg, nint wParam)
+    {
+        if (msg != NativePointerInput.WM_POINTERDOWN &&
+            msg != NativePointerInput.WM_POINTERUPDATE &&
+            msg != NativePointerInput.WM_POINTERUP &&
+            msg != NativePointerInput.WM_POINTERCAPTURECHANGED &&
+            msg != NativePointerInput.WM_POINTERLEAVE)
+        {
+            return false;
+        }
+
+        if (_touchPageDropTargets.Count == 0 || !PanePages.IsVisible)
+        {
+            return false;
+        }
+
+        uint pointerId = NativePointerInput.ExtractPointerId(wParam);
+        if (!NativePointerInput.GetPointerType(pointerId, out uint ptrType) ||
+            (ptrType != NativePointerInput.PT_TOUCH && ptrType != NativePointerInput.PT_PEN))
+        {
+            return false;
+        }
+
+        if (msg == NativePointerInput.WM_POINTERDOWN)
+        {
+            if (_activeNativePagePointerId.HasValue ||
+                !NativePointerInput.GetPointerInfo(pointerId, out var ptrInfo))
+            {
+                return false;
+            }
+
+            Point winPos;
+            try
+            {
+                winPos = PointFromScreen(new Point(ptrInfo.ptPixelLocation.X, ptrInfo.ptPixelLocation.Y));
+            }
+            catch
+            {
+                return false;
+            }
+
+            // Hit-test which page row in PagesListPanel was pressed
+            TouchPageDropTarget? hitRow = null;
+            foreach (var pt in _touchPageDropTargets)
+            {
+                if (!pt.RowHost.IsVisible || pt.RowHost.ActualHeight <= 0) continue;
+                try
+                {
+                    var origin = pt.RowHost.TransformToAncestor(this).Transform(new Point(0, 0));
+                    var rect = new Rect(origin, new Size(pt.RowHost.ActualWidth, pt.RowHost.ActualHeight));
+                    if (rect.Contains(winPos))
+                    {
+                        // Ignore clicks on the left 22px expand/collapse chevron column
+                        if (winPos.X - rect.Left < 24.0) return false;
+                        hitRow = pt;
+                        break;
+                    }
+                }
+                catch { }
+            }
+
+            if (hitRow == null) return false;
+
+            CancelNativePageLongPress();
+            ClearNativePageDropVisuals();
+
+            _activeNativePagePointerId = pointerId;
+            _activeNativePageDragSource = hitRow;
+            _pageDragStartPoint = winPos;
+            _pageDragCandidate = hitRow.Page;
+            _pageDragMode = PageDragMode.None;
+            _pageDragIsStylusOrTouch = true;
+            _pageLongPressArmed = false;
+            _suppressNextPageClick = false;
+            _pageLongPressBorder = hitRow.RowBorder;
+            _pageLongPressRestoreBorderBrush = hitRow.NormalBorder;
+
+            var accentBrush = (Brush)FindResource("OneNotePurple");
+            var activeBrush = (Brush)FindResource("BgActiveDark");
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(380) };
+            timer.Tick += (_, _) =>
+            {
+                timer.Stop();
+                if (_pageLongPressTimer != timer) return;
+                _pageLongPressTimer = null;
+                if (_activeNativePagePointerId == pointerId && _activeNativePageDragSource == hitRow)
+                {
+                    _pageLongPressArmed = true;
+                    _suppressNextPageClick = true;
+                    hitRow.RowBorder.BorderBrush = accentBrush;
+                    hitRow.RowBorder.BorderThickness = new Thickness(1.8);
+                    hitRow.RowBorder.Background = activeBrush;
+                    ShowTransientStatus("Drag to move page · Release for menu");
+                }
+            };
+            _pageLongPressTimer = timer;
+            timer.Start();
+
+            // Do NOT consume WM_POINTERDOWN yet so quick taps & quick touch scrolling still work natively
+            return false;
+        }
+
+        if (_activeNativePagePointerId != pointerId || _activeNativePageDragSource == null)
+        {
+            return false;
+        }
+
+        var src = _activeNativePageDragSource;
+        Point currentPos = _pageDragStartPoint;
+        if (NativePointerInput.GetPointerInfo(pointerId, out var moveInfo))
+        {
+            try
+            {
+                currentPos = PointFromScreen(new Point(moveInfo.ptPixelLocation.X, moveInfo.ptPixelLocation.Y));
+            }
+            catch { }
+        }
+
+        if (msg == NativePointerInput.WM_POINTERUPDATE)
+        {
+            double dx = currentPos.X - _pageDragStartPoint.X;
+            double dy = currentPos.Y - _pageDragStartPoint.Y;
+
+            if (!_pageLongPressArmed)
+            {
+                if (Math.Abs(dx) > 14.0 || Math.Abs(dy) > 14.0)
+                {
+                    CancelNativePageLongPress();
+                    _activeNativePagePointerId = null;
+                    _activeNativePageDragSource = null;
+                    _pageDragCandidate = null;
+                    _pageDragIsStylusOrTouch = false;
+                }
+                return false;
+            }
+
+            UpdateNativePageDragVisuals(src, currentPos, dx, dy);
+            return true; // Consume update so ScrollViewer never steals the armed drag!
+        }
+
+        if (msg == NativePointerInput.WM_POINTERUP || msg == NativePointerInput.WM_POINTERCAPTURECHANGED)
+        {
+            bool wasArmed = _pageLongPressArmed;
+            FinishNativePageDrag(src, currentPos, cancelled: msg == NativePointerInput.WM_POINTERCAPTURECHANGED);
+            return wasArmed;
+        }
+
+        return false;
+    }
+
+    private void ClearNativePageDropVisuals()
+    {
+        if (_activeTouchPageDrop != null)
+        {
+            _activeTouchPageDrop.TopLine.Visibility = Visibility.Collapsed;
+            _activeTouchPageDrop.BottomLine.Visibility = Visibility.Collapsed;
+            _activeTouchPageDrop = null;
+        }
+        if (_activeTouchSectionDrop != null)
+        {
+            _activeTouchSectionDrop.HighlightBorder.BorderBrush = _activeTouchSectionDrop.RestoreBorder;
+            _activeTouchSectionDrop.HighlightBorder.BorderThickness = new Thickness(1);
+            _activeTouchSectionDrop = null;
+        }
+    }
+
+    private void CancelNativePageLongPress()
+    {
+        if (_pageLongPressTimer != null)
+        {
+            _pageLongPressTimer.Stop();
+            _pageLongPressTimer = null;
+        }
+        if (_pageLongPressBorder != null)
+        {
+            _pageLongPressBorder.BorderThickness = new Thickness(1);
+            if (_pageLongPressRestoreBorderBrush != null)
+            {
+                _pageLongPressBorder.BorderBrush = _pageLongPressRestoreBorderBrush;
+            }
+            _pageLongPressBorder = null;
+            _pageLongPressRestoreBorderBrush = null;
+        }
+        _pageLongPressArmed = false;
+    }
+
+    private void UpdateNativePageDragVisuals(TouchPageDropTarget src, Point currentPos, double dx, double dy)
+    {
+        var accentBrush = (Brush)FindResource("OneNotePurple");
+
+        // 1. Check if hovering over another Section (sidebar or top tabs)
+        TouchSectionDropTarget? hoveredSection = null;
+        foreach (var secTarget in _touchSectionDropTargets)
+        {
+            if (secTarget.Sec.Id == _currentSection?.Id || !secTarget.Host.IsVisible || secTarget.Host.ActualWidth <= 0) continue;
+            try
+            {
+                var origin = secTarget.Host.TransformToAncestor(this).Transform(new Point(0, 0));
+                var rect = new Rect(origin, new Size(secTarget.Host.ActualWidth, secTarget.Host.ActualHeight));
+                if (rect.Contains(currentPos))
+                {
+                    hoveredSection = secTarget;
+                    break;
+                }
+            }
+            catch { }
+        }
+
+        if (hoveredSection != null)
+        {
+            _pageDragMode = PageDragMode.VerticalOrFolder;
+            src.RowBorder.RenderTransform = null;
+            src.RowBorder.Opacity = 0.5;
+            if (_activeTouchPageDrop != null)
+            {
+                _activeTouchPageDrop.TopLine.Visibility = Visibility.Collapsed;
+                _activeTouchPageDrop.BottomLine.Visibility = Visibility.Collapsed;
+                _activeTouchPageDrop = null;
+            }
+            if (!ReferenceEquals(_activeTouchSectionDrop, hoveredSection))
+            {
+                if (_activeTouchSectionDrop != null)
+                {
+                    _activeTouchSectionDrop.HighlightBorder.BorderBrush = _activeTouchSectionDrop.RestoreBorder;
+                    _activeTouchSectionDrop.HighlightBorder.BorderThickness = new Thickness(1);
+                }
+                _activeTouchSectionDrop = hoveredSection;
+                hoveredSection.HighlightBorder.BorderBrush = accentBrush;
+                hoveredSection.HighlightBorder.BorderThickness = new Thickness(1.8);
+            }
+            return;
+        }
+        else if (_activeTouchSectionDrop != null)
+        {
+            _activeTouchSectionDrop.HighlightBorder.BorderBrush = _activeTouchSectionDrop.RestoreBorder;
+            _activeTouchSectionDrop.HighlightBorder.BorderThickness = new Thickness(1);
+            _activeTouchSectionDrop = null;
+        }
+
+        if (_pageDragMode == PageDragMode.None)
+        {
+            if (Math.Abs(dx) < 8.0 && Math.Abs(dy) < 8.0) return;
+
+            bool multiSelected = _selectedPageIds.Count > 1 && _selectedPageIds.Contains(src.Page.Id);
+            bool horizontalDominant = !multiSelected && Math.Abs(dx) > Math.Abs(dy) * 1.25;
+            bool canSlideHorizontally = src.AllowDragReorder && horizontalDominant && !(dx < 0 && src.Page.IndentLevel == 0);
+
+            if (canSlideHorizontally)
+            {
+                _pageDragMode = PageDragMode.HorizontalIndent;
+            }
+            else
+            {
+                _pageDragMode = PageDragMode.VerticalOrFolder;
+                src.RowBorder.Opacity = 0.5;
+            }
+        }
+
+        if (_pageDragMode == PageDragMode.HorizontalIndent && _currentSection != null)
+        {
+            if (Math.Abs(dy) > 22.0)
+            {
+                src.RowBorder.RenderTransform = null;
+                _pageDragMode = PageDragMode.VerticalOrFolder;
+                src.RowBorder.Opacity = 0.5;
+            }
+            else
+            {
+                int idx = _currentSection.Pages.FindIndex(p => p.Id == src.Page.Id);
+                bool canIndentRight = idx > 0 && src.Page.IndentLevel < PageHierarchyService.GetMaxAllowedIndentAfter(_currentSection.Pages, idx - 1);
+                bool canOutdentLeft = src.Page.IndentLevel > 0;
+
+                double clampedSlide = 0;
+                if (dx > 0 && canIndentRight) clampedSlide = Math.Min(dx, 24.0);
+                else if (dx < 0 && canOutdentLeft) clampedSlide = Math.Max(dx, -24.0);
+
+                src.RowBorder.RenderTransform = new TranslateTransform(clampedSlide, 0);
+                src.RowBorder.BorderBrush = Math.Abs(clampedSlide) >= 16.0 ? accentBrush : src.NormalBorder;
+                return;
+            }
+        }
+
+        if (_pageDragMode == PageDragMode.VerticalOrFolder && src.AllowDragReorder)
+        {
+            // Auto-scroll PagesListPanel ScrollViewer when near top or bottom edge
+            if (VisualTreeHelper.GetParent(PagesListPanel) is ScrollViewer sv)
+            {
+                try
+                {
+                    var svOrigin = sv.TransformToAncestor(this).Transform(new Point(0, 0));
+                    double localY = currentPos.Y - svOrigin.Y;
+                    if (localY < 28.0 && sv.VerticalOffset > 0)
+                    {
+                        sv.ScrollToVerticalOffset(Math.Max(0, sv.VerticalOffset - 14.0));
+                    }
+                    else if (localY > sv.ActualHeight - 28.0 && sv.VerticalOffset < sv.ScrollableHeight)
+                    {
+                        sv.ScrollToVerticalOffset(Math.Min(sv.ScrollableHeight, sv.VerticalOffset + 14.0));
+                    }
+                }
+                catch { }
+            }
+
+            // Hit-test target page row
+            TouchPageDropTarget? hit = null;
+            bool insertBefore = true;
+            foreach (var pt in _touchPageDropTargets)
+            {
+                if (pt.Page.Id == src.Page.Id || !pt.RowHost.IsVisible || pt.RowHost.ActualHeight <= 0) continue;
+                try
+                {
+                    var rOrigin = pt.RowHost.TransformToAncestor(this).Transform(new Point(0, 0));
+                    var rect = new Rect(rOrigin, new Size(pt.RowHost.ActualWidth, pt.RowHost.ActualHeight));
+                    if (currentPos.X >= rect.Left - 24 && currentPos.X <= rect.Right + 24 &&
+                        currentPos.Y >= rect.Top && currentPos.Y <= rect.Bottom)
+                    {
+                        hit = pt;
+                        insertBefore = (currentPos.Y - rect.Top) < (rect.Height * 0.5);
+                        break;
+                    }
+                }
+                catch { }
+            }
+
+            if (_activeTouchPageDrop != null && !ReferenceEquals(_activeTouchPageDrop, hit))
+            {
+                _activeTouchPageDrop.TopLine.Visibility = Visibility.Collapsed;
+                _activeTouchPageDrop.BottomLine.Visibility = Visibility.Collapsed;
+            }
+            _activeTouchPageDrop = hit;
+            _activeTouchPageInsertBefore = insertBefore;
+            if (hit != null)
+            {
+                hit.TopLine.Visibility = insertBefore ? Visibility.Visible : Visibility.Collapsed;
+                hit.BottomLine.Visibility = insertBefore ? Visibility.Collapsed : Visibility.Visible;
+            }
+        }
+    }
+
+    private void FinishNativePageDrag(TouchPageDropTarget src, Point endPos, bool cancelled)
+    {
+        bool wasArmed = _pageLongPressArmed;
+        var mode = _pageDragMode;
+        var secDrop = _activeTouchSectionDrop;
+        var pageDrop = _activeTouchPageDrop;
+        bool insertBefore = _activeTouchPageInsertBefore;
+
+        _activeNativePagePointerId = null;
+        _activeNativePageDragSource = null;
+        CancelNativePageLongPress();
+        ClearNativePageDropVisuals();
+
+        src.RowBorder.RenderTransform = null;
+        src.RowBorder.Opacity = src.IsCutPending ? 0.5 : 1.0;
+        src.RowBorder.BorderBrush = src.NormalBorder;
+        src.RowBorder.BorderThickness = new Thickness(1);
+
+        _pageDragMode = PageDragMode.None;
+        _pageDragCandidate = null;
+        _pageDragIsStylusOrTouch = false;
+
+        if (cancelled || (!wasArmed && mode == PageDragMode.None))
+        {
+            return;
+        }
+
+        _suppressNextPageClick = true;
+
+        if (secDrop != null && _currentSection != null && secDrop.Sec.Id != _currentSection.Id)
+        {
+            var moving = (_selectedPageIds.Count > 1 && _selectedPageIds.Contains(src.Page.Id))
+                ? GetSelectedPagesInSectionOrder(src.Page)
+                : [src.Page];
+            _ = MovePagesToSectionAsync(moving, secDrop.Nb, secDrop.Sec);
+            return;
+        }
+
+        if (mode == PageDragMode.HorizontalIndent && _currentSection != null)
+        {
+            double dx = endPos.X - _pageDragStartPoint.X;
+            int idx = _currentSection.Pages.FindIndex(p => p.Id == src.Page.Id);
+            bool changed = false;
+            if (dx >= 16.0)
+            {
+                changed = PageHierarchyService.TryIndentRight(_currentSection.Pages, idx);
+            }
+            else if (dx <= -16.0)
+            {
+                changed = PageHierarchyService.TryOutdentLeft(_currentSection.Pages, idx);
+            }
+            if (changed)
+            {
+                _repository.SaveSectionPageOrder(_currentSection.Pages);
+                RebuildPagesList();
+            }
+            return;
+        }
+
+        if (mode == PageDragMode.VerticalOrFolder && pageDrop != null && _currentSection != null && src.DisplayPages != null)
+        {
+            int dropIndent = PageHierarchyService.ComputeVerticalDropIndent(src.DisplayPages, pageDrop.DisplayIndex, insertBefore);
+            if (PageHierarchyService.TryMoveSubtree(_currentSection.Pages, src.Page.Id, pageDrop.Page.Id, insertBefore, dropIndent))
+            {
+                _repository.SaveSectionPageOrder(_currentSection.Pages);
+                RebuildPagesList();
+            }
+            return;
+        }
+
+        // Long-pressed without dragging -> open the page's context menu!
+        if (wasArmed && mode == PageDragMode.None && secDrop == null && pageDrop == null)
+        {
+            OpenPageRowContextMenu(src.RowBorder, src.Page, _currentNotebook, _currentSection, isSearchRow: false);
+        }
+    }
+
+    private void OpenPageRowContextMenu(Border rowBorder, NotePage page, Notebook? nb, Section? sec, bool isSearchRow)
+    {
+        var ctx = rowBorder.ContextMenu ?? new ContextMenu();
+        rowBorder.ContextMenu = ctx;
+        PopulatePageRowContextMenu(ctx, page, nb, sec, isSearchRow);
+        ctx.PlacementTarget = rowBorder;
+        ctx.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        ctx.IsOpen = true;
+    }
+
+    private void FocusPageTitleAtPoint(Point ptInTitle, bool showTouchKeyboard = true)
+    {
+        if (TxtPageTitle.Visibility != Visibility.Visible || _currentPage == null) return;
+        _canvas.CommitActiveTextEdit();
+        bool wasFocused = TxtPageTitle.IsKeyboardFocused;
+        if (!wasFocused)
+        {
+            TxtPageTitle.Focus();
+            Keyboard.Focus(TxtPageTitle);
+        }
+
+        if (!wasFocused)
+        {
+            if (string.Equals(TxtPageTitle.Text, "Untitled page", StringComparison.OrdinalIgnoreCase))
+            {
+                TxtPageTitle.SelectAll();
+            }
+            else
+            {
+                int charIdx = TxtPageTitle.GetCharacterIndexFromPoint(ptInTitle, snapToText: true);
+                TxtPageTitle.CaretIndex = charIdx >= 0 ? charIdx : TxtPageTitle.Text.Length;
+            }
+        }
+
+        if (showTouchKeyboard)
+        {
+            Dispatcher.BeginInvoke(TouchKeyboardHelper.TryShowTouchKeyboard, DispatcherPriority.Input);
+        }
     }
 
     // ==================== DYNAMIC ONENOTE PEN / MARKER / ERASER GALLERY ====================
@@ -1333,14 +1934,156 @@ public partial class MainWindow : Window
         }
     }
 
-    private void LoadInitialData()
+    private async Task LoadInitialDataAsync(Action<double, string>? reportProgress = null)
     {
-        var initialNotebooks = _repository.EnsureDefaultNotebookAndLoadHierarchy();
-        ReloadHierarchyAndSelect(
-            _appSettings.LastOpenedNotebookId,
-            _appSettings.LastOpenedSectionId,
-            _appSettings.LastOpenedPageId,
-            preloadedNotebooks: initialNotebooks);
+        TxtSaveStatus.Text = "Loading notebook...";
+        List<(string Id, string FilePath, int SortOrder)> deferredNotebooks = [];
+        List<Notebook> initialNotebooks;
+        string? priorityNbId = _appSettings.LastOpenedNotebookId;
+        string? prioritySecId = _appSettings.LastOpenedSectionId;
+        try
+        {
+            initialNotebooks = await Task.Run(() =>
+            {
+                var list = _repository.EnsureDefaultNotebookAndLoadHierarchyFast(
+                    out var deferredLinks,
+                    deferCloudPlaceholders: true,
+                    priorityNotebookId: priorityNbId,
+                    progressCallback: (frac, msg) => reportProgress?.Invoke(frac * 0.85, msg),
+                    prioritySectionId: prioritySecId,
+                    onlyPriorityNotebook: true);
+                deferredNotebooks = deferredLinks;
+                return list;
+            });
+        }
+        catch
+        {
+            initialNotebooks = [];
+        }
+
+        _deferredNotebookLinks.Clear();
+        foreach (var (linkId, filePath, sortOrder) in deferredNotebooks)
+        {
+            _deferredNotebookLinks[linkId] = (filePath, sortOrder);
+            if (!initialNotebooks.Any(n => n.Id == linkId))
+            {
+                _collapsedNotebookIds.Add(linkId);
+                initialNotebooks.Add(new Notebook
+                {
+                    Id = linkId,
+                    Name = Path.GetFileNameWithoutExtension(filePath),
+                    ColorHex = "#3B82F6",
+                    FilePath = filePath,
+                    SortOrder = sortOrder
+                });
+            }
+        }
+        initialNotebooks.Sort((a, b) => a.SortOrder.CompareTo(b.SortOrder));
+
+        if (initialNotebooks.Count > 0)
+        {
+            reportProgress?.Invoke(0.90, "Opening last page...");
+            ReloadHierarchyAndSelect(
+                _appSettings.LastOpenedNotebookId,
+                _appSettings.LastOpenedSectionId,
+                _appSettings.LastOpenedPageId,
+                preloadedNotebooks: initialNotebooks);
+        }
+
+        reportProgress?.Invoke(1.0, "Ready");
+
+        if (initialNotebooks.Count == 0)
+        {
+            TxtSaveStatus.Text = "Saved";
+        }
+    }
+
+    private async Task<Notebook?> EnsureNotebookLoadedAsync(Notebook nb)
+    {
+        if (_repository.IsNotebookMounted(nb.Id))
+        {
+            return nb;
+        }
+
+        if (!_deferredNotebookLinks.TryGetValue(nb.Id, out var link))
+        {
+            if (string.IsNullOrWhiteSpace(nb.FilePath)) return nb;
+            link = (nb.FilePath, nb.SortOrder);
+        }
+
+        TxtSaveStatus.Text = $"Opening \"{nb.Name}\"...";
+        Notebook? loadedNb = await Task.Run(() => _repository.MountDeferredNotebookLink(nb.Id, link.FilePath, link.SortOrder));
+        if (loadedNb == null)
+        {
+            TxtSaveStatus.Text = "Saved";
+            return null;
+        }
+
+        _deferredNotebookLinks.Remove(nb.Id);
+        int existingIdx = _notebooks.FindIndex(n => n.Id == nb.Id);
+        if (existingIdx >= 0)
+        {
+            _notebooks[existingIdx] = loadedNb;
+        }
+        else
+        {
+            _notebooks.Add(loadedNb);
+            _notebooks = _notebooks.OrderBy(n => n.SortOrder).ToList();
+        }
+        TxtSaveStatus.Text = "Saved";
+        return loadedNb;
+    }
+
+    private async Task MountDeferredCloudNotebooksAsync(List<(string Id, string FilePath, int SortOrder)> deferredLinks)
+    {
+        int total = deferredLinks.Count;
+        int done = 0;
+        foreach (var (linkId, filePath, sortOrder) in deferredLinks)
+        {
+            string nbName = Path.GetFileNameWithoutExtension(filePath);
+            TxtSaveStatus.Text = total == 1
+                ? $"Downloading \"{nbName}\" from OneDrive..."
+                : $"Downloading \"{nbName}\" ({done + 1}/{total}) from OneDrive...";
+
+            Notebook? loadedNb = await Task.Run(() => _repository.MountDeferredNotebookLink(linkId, filePath, sortOrder));
+            done++;
+
+            if (loadedNb == null) continue;
+
+            if (!_notebooks.Any(n => n.Id == loadedNb.Id))
+            {
+                _notebooks.Add(loadedNb);
+                _notebooks = _notebooks.OrderBy(n => n.SortOrder).ToList();
+            }
+
+            if (_currentNotebook == null ||
+                (_appSettings.LastOpenedNotebookId == loadedNb.Id && !_hasUnsavedChanges))
+            {
+                _currentNotebook = loadedNb;
+                _currentSection = loadedNb.Sections.FirstOrDefault(s => s.Id == _appSettings.LastOpenedSectionId)
+                                  ?? loadedNb.Sections.FirstOrDefault();
+                _currentPage = _currentSection?.Pages.FirstOrDefault(p => p.Id == _appSettings.LastOpenedPageId)
+                               ?? _currentSection?.Pages.FirstOrDefault();
+                SetSingleSelectedPage(_currentPage);
+                RebuildNotebooksTree();
+                RebuildPagesList();
+                LoadSelectedPageDocument();
+            }
+            else
+            {
+                RebuildNotebooksTree();
+            }
+        }
+
+        if (_notebooks.Count == 0)
+        {
+            var fallback = await Task.Run(() => _repository.EnsureDefaultNotebookAndLoadHierarchy());
+            ReloadHierarchyAndSelect(null, null, null, preloadedNotebooks: fallback);
+        }
+        else
+        {
+            ShowTransientStatus(total == 1 ? "Downloaded notebook from OneDrive" : $"Downloaded {total} notebooks from OneDrive");
+        }
     }
 
     private void ReloadHierarchyAndSelect(
@@ -1391,6 +2134,7 @@ public partial class MainWindow : Window
 
             var pages = _currentSection?.Pages ?? [];
             _currentPage = pages.FirstOrDefault(p => p.Id == pageId) ?? pages.FirstOrDefault();
+            SetSingleSelectedPage(_currentPage);
 
             RebuildNotebooksTree();
             RebuildPagesList();
@@ -1408,6 +2152,7 @@ public partial class MainWindow : Window
     private void RebuildNotebooksTree()
     {
         NotebooksTreePanel.Children.Clear();
+        _touchSectionDropTargets.RemoveAll(t => !t.IsTopTab);
 
         foreach (var nb in _notebooks)
         {
@@ -1479,11 +2224,29 @@ public partial class MainWindow : Window
 
         border.MouseEnter += (_, _) => border.Background = hoverBrush;
         border.MouseLeave += (_, _) => border.Background = Brushes.Transparent;
-        border.MouseLeftButtonUp += (_, _) =>
+        border.MouseLeftButtonUp += async (_, _) =>
         {
-            if (_collapsedNotebookIds.Contains(nb.Id)) _collapsedNotebookIds.Remove(nb.Id);
-            else _collapsedNotebookIds.Add(nb.Id);
-            _currentNotebook = nb;
+            Notebook targetNb = nb;
+            if (!_repository.IsNotebookMounted(nb.Id))
+            {
+                var loaded = await EnsureNotebookLoadedAsync(nb);
+                if (loaded == null) return;
+                targetNb = loaded;
+                _collapsedNotebookIds.Remove(targetNb.Id);
+                SaveCurrentPageNow();
+                _currentNotebook = targetNb;
+                _currentSection = targetNb.Sections.FirstOrDefault();
+                _currentPage = _currentSection?.Pages.FirstOrDefault();
+                SetSingleSelectedPage(_currentPage);
+                RebuildNotebooksTree();
+                RebuildPagesList();
+                LoadSelectedPageDocument();
+                return;
+            }
+
+            if (_collapsedNotebookIds.Contains(targetNb.Id)) _collapsedNotebookIds.Remove(targetNb.Id);
+            else _collapsedNotebookIds.Add(targetNb.Id);
+            _currentNotebook = targetNb;
             RebuildNotebooksTree();
         };
 
@@ -1518,12 +2281,57 @@ public partial class MainWindow : Window
         ctx.Items.Add(miColor);
         ctx.Items.Add(miShowExplorer);
         ctx.Items.Add(miExport);
+        if (!_repository.IsNotebookSplitFormat(nb.Id))
+        {
+            var miSplit = new MenuItem { Header = "Split into Section Files (Faster Sync)..." };
+            miSplit.Click += (_, _) => _ = ConvertNotebookToSplitSectionsAsync(nb);
+            ctx.Items.Add(miSplit);
+        }
         ctx.Items.Add(new Separator());
         ctx.Items.Add(miRename);
         ctx.Items.Add(miUnlink);
         ctx.Items.Add(new Separator());
         ctx.Items.Add(miDelete);
         return ctx;
+    }
+
+    private async Task ConvertNotebookToSplitSectionsAsync(Notebook nb)
+    {
+        if (_repository.IsNotebookSplitFormat(nb.Id)) return;
+        SaveCurrentPageNow();
+
+        if (!AppDialog.ConfirmDelete(
+                this,
+                "Split Notebook into Section Files?",
+                $"Convert \"{nb.Name}\" from a single .notes file into a split-section folder ({nb.Name}\\{nb.Name}.notes + one file per section)?\n\nThis dramatically speeds up OneDrive syncing and startup for large notebooks. You can still export the full notebook as a single .notes file anytime.",
+                confirmLabel: "Split Notebook"))
+        {
+            return;
+        }
+
+        ImportProgressDialog? progressDlg = null;
+        try
+        {
+            progressDlg = new ImportProgressDialog(this, $"Splitting {nb.Name}", "Preparing section files...");
+            progressDlg.Show();
+
+            var progress = new Progress<(int Current, int Total, string Status)>(p =>
+            {
+                progressDlg?.UpdateProgress(p.Current, p.Total, p.Status);
+            });
+
+            var converted = await Task.Run(() => _repository.ConvertNotebookToSplitSections(nb.Id, progress));
+            progressDlg.Close();
+            progressDlg = null;
+
+            ReloadHierarchyAndSelect(converted.Id, _currentSection?.Id, _currentPage?.Id);
+            ShowTransientStatus($"Split \"{converted.Name}\" into {converted.Sections.Count} section files");
+        }
+        catch (Exception ex)
+        {
+            try { progressDlg?.Close(); } catch { }
+            AppDialog.ShowError(this, "Split Notebook", $"Could not split notebook:\n{ex.Message}");
+        }
     }
 
     private void ShowNotebookInExplorer(Notebook nb)
@@ -1556,14 +2364,35 @@ public partial class MainWindow : Window
         }
     }
 
-    private Border CreateSectionRow(Notebook nb, Section sec)
+    private Grid CreateSectionRow(Notebook nb, Section sec)
     {
         bool isSelected = _currentSection?.Id == sec.Id;
         var activeBrush = (Brush)FindResource("BgActiveDark");
         var hoverBrush = (Brush)FindResource("BgHoverDark");
         var primaryText = (Brush)FindResource("TextPrimaryDark");
         var mutedText = (Brush)FindResource("TextMutedDark");
+        var accentBrush = (Brush)FindResource("OneNotePurple");
         var normalBg = isSelected ? activeBrush : Brushes.Transparent;
+
+        var rowHost = new Grid { AllowDrop = true };
+        var topDropLine = new Border
+        {
+            Height = 2,
+            Background = accentBrush,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(14, 0, 6, 0),
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false
+        };
+        var bottomDropLine = new Border
+        {
+            Height = 2,
+            Background = accentBrush,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(14, 0, 6, 0),
+            Visibility = Visibility.Collapsed,
+            IsHitTestVisible = false
+        };
 
         var border = new Border
         {
@@ -1576,11 +2405,119 @@ public partial class MainWindow : Window
             AllowDrop = true,
             Cursor = Cursors.Hand
         };
+        Stylus.SetIsPressAndHoldEnabled(border, false);
 
-        var accentBrush = (Brush)FindResource("OneNotePurple");
-        border.DragOver += (_, e) =>
+        void CancelSectionLongPress()
         {
-            if (!e.Data.GetDataPresent("BetterNotesPageId") || _currentSection?.Id == sec.Id)
+            if (_sectionLongPressTimer != null)
+            {
+                _sectionLongPressTimer.Stop();
+                _sectionLongPressTimer = null;
+            }
+            _sectionLongPressArmed = false;
+        }
+
+        border.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            CancelSectionLongPress();
+            _sectionDragStartPoint = e.GetPosition(this);
+            _sectionDragCandidate = (nb.Id, sec.Id);
+            _sectionDragIsStylusOrTouch = e.StylusDevice != null;
+            _suppressNextSectionClick = false;
+            if (_sectionDragIsStylusOrTouch)
+            {
+                _sectionLongPressArmed = false;
+                var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+                timer.Tick += (_, _) =>
+                {
+                    timer.Stop();
+                    if (_sectionLongPressTimer != timer) return;
+                    _sectionLongPressTimer = null;
+                    if (_sectionDragCandidate == (nb.Id, sec.Id) && Mouse.LeftButton == MouseButtonState.Pressed)
+                    {
+                        _sectionLongPressArmed = true;
+                        border.BorderBrush = accentBrush;
+                    }
+                };
+                _sectionLongPressTimer = timer;
+                timer.Start();
+            }
+            else
+            {
+                _sectionLongPressArmed = true;
+            }
+        };
+
+        border.PreviewMouseMove += (_, e) =>
+        {
+            if (e.LeftButton != MouseButtonState.Pressed || _sectionDragCandidate != (nb.Id, sec.Id)) return;
+            var pos = e.GetPosition(this);
+            double dx = pos.X - _sectionDragStartPoint.X;
+            double dy = pos.Y - _sectionDragStartPoint.Y;
+            if (_sectionDragIsStylusOrTouch && !_sectionLongPressArmed)
+            {
+                if (Math.Abs(dx) > 12.0 || Math.Abs(dy) > 12.0)
+                {
+                    CancelSectionLongPress();
+                    _sectionDragCandidate = null;
+                }
+                return;
+            }
+            if (Math.Abs(dx) < 8.0 && Math.Abs(dy) < 8.0) return;
+
+            CancelSectionLongPress();
+            _suppressNextSectionClick = true;
+            border.Opacity = 0.45;
+            try
+            {
+                var data = new DataObject();
+                data.SetData("BetterNotesSectionDrag", $"{nb.Id}|{sec.Id}");
+                DragDrop.DoDragDrop(border, data, DragDropEffects.Move);
+            }
+            finally
+            {
+                border.Opacity = 1.0;
+                border.BorderBrush = Brushes.Transparent;
+                _sectionDragCandidate = null;
+                _sectionDragIsStylusOrTouch = false;
+                _sectionLongPressArmed = false;
+            }
+        };
+
+        border.PreviewMouseLeftButtonUp += (_, _) =>
+        {
+            CancelSectionLongPress();
+            _sectionDragCandidate = null;
+            _sectionDragIsStylusOrTouch = false;
+        };
+
+        rowHost.DragOver += (_, e) =>
+        {
+            if (e.Data.GetDataPresent("BetterNotesSectionDrag") &&
+                e.Data.GetData("BetterNotesSectionDrag") is string payload)
+            {
+                var parts = payload.Split('|');
+                if (parts.Length == 2 && parts[0] == nb.Id && parts[1] != sec.Id)
+                {
+                    var localPos = e.GetPosition(rowHost);
+                    bool insertBefore = localPos.Y < (rowHost.ActualHeight * 0.5);
+                    topDropLine.Visibility = insertBefore ? Visibility.Visible : Visibility.Collapsed;
+                    bottomDropLine.Visibility = insertBefore ? Visibility.Collapsed : Visibility.Visible;
+                    border.BorderBrush = Brushes.Transparent;
+                    e.Effects = DragDropEffects.Move;
+                    e.Handled = true;
+                    return;
+                }
+                topDropLine.Visibility = Visibility.Collapsed;
+                bottomDropLine.Visibility = Visibility.Collapsed;
+                e.Effects = DragDropEffects.None;
+                return;
+            }
+
+            topDropLine.Visibility = Visibility.Collapsed;
+            bottomDropLine.Visibility = Visibility.Collapsed;
+            if ((!e.Data.GetDataPresent("BetterNotesPageId") && !e.Data.GetDataPresent("BetterNotesPageIds")) ||
+                _currentSection?.Id == sec.Id)
             {
                 e.Effects = DragDropEffects.None;
                 return;
@@ -1590,19 +2527,45 @@ public partial class MainWindow : Window
             e.Effects = DragDropEffects.Move;
             e.Handled = true;
         };
-        border.DragLeave += (_, _) =>
+        rowHost.DragLeave += (_, _) =>
         {
+            topDropLine.Visibility = Visibility.Collapsed;
+            bottomDropLine.Visibility = Visibility.Collapsed;
             border.BorderBrush = Brushes.Transparent;
             border.Background = _currentSection?.Id == sec.Id ? activeBrush : Brushes.Transparent;
         };
-        border.Drop += (_, e) =>
+        rowHost.Drop += (_, e) =>
         {
+            topDropLine.Visibility = Visibility.Collapsed;
+            bottomDropLine.Visibility = Visibility.Collapsed;
             border.BorderBrush = Brushes.Transparent;
             border.Background = _currentSection?.Id == sec.Id ? activeBrush : Brushes.Transparent;
-            if (!e.Data.GetDataPresent("BetterNotesPageId") || _currentSection?.Id == sec.Id) return;
-            if (e.Data.GetData("BetterNotesPageId") is string pageId)
+
+            if (e.Data.GetDataPresent("BetterNotesSectionDrag") &&
+                e.Data.GetData("BetterNotesSectionDrag") is string payload)
             {
-                MovePageSubtreeToSection(pageId, nb, sec);
+                var parts = payload.Split('|');
+                if (parts.Length == 2 && parts[0] == nb.Id && parts[1] != sec.Id)
+                {
+                    bool insertBefore = e.GetPosition(rowHost).Y < (rowHost.ActualHeight * 0.5);
+                    ReorderSectionInNotebook(nb, parts[1], sec.Id, insertBefore);
+                    e.Handled = true;
+                }
+                return;
+            }
+
+            if (_currentSection?.Id == sec.Id) return;
+            if (e.Data.GetDataPresent("BetterNotesPageIds") &&
+                e.Data.GetData("BetterNotesPageIds") is string[] pageIds &&
+                pageIds.Length > 0)
+            {
+                _ = MovePageIdsToSectionAsync(pageIds, nb, sec);
+                e.Handled = true;
+            }
+            else if (e.Data.GetDataPresent("BetterNotesPageId") &&
+                e.Data.GetData("BetterNotesPageId") is string pageId)
+            {
+                _ = MovePageIdsToSectionAsync([pageId], nb, sec);
                 e.Handled = true;
             }
         };
@@ -1631,6 +2594,7 @@ public partial class MainWindow : Window
         });
 
         border.Child = panel;
+        _touchSectionDropTargets.Add(new TouchSectionDropTarget(rowHost, border, Brushes.Transparent, nb, sec, IsTopTab: false));
 
         border.MouseEnter += (_, _) =>
         {
@@ -1645,12 +2609,18 @@ public partial class MainWindow : Window
         };
         border.MouseLeftButtonUp += (_, _) =>
         {
+            if (_suppressNextSectionClick)
+            {
+                _suppressNextSectionClick = false;
+                return;
+            }
             CloseSettingsView();
             if (_currentSection?.Id == sec.Id) return;
             SaveCurrentPageNow();
             _currentNotebook = nb;
             _currentSection = sec;
             _currentPage = sec.Pages.FirstOrDefault();
+            SetSingleSelectedPage(_currentPage);
             RebuildNotebooksTree();
             RebuildPagesList();
             LoadSelectedPageDocument();
@@ -1676,93 +2646,251 @@ public partial class MainWindow : Window
         ctx.Items.Add(miDelete);
         border.ContextMenu = ctx;
 
-        return border;
+        rowHost.Children.Add(border);
+        rowHost.Children.Add(topDropLine);
+        rowHost.Children.Add(bottomDropLine);
+        return rowHost;
     }
 
-    private void MovePageSubtreeToSection(string draggedPageId, Notebook targetNb, Section targetSec)
+    private void ReorderSectionInNotebook(Notebook nb, string draggedSectionId, string targetSectionId, bool insertBefore)
     {
-        if (_currentSection == null || _currentSection.Id == targetSec.Id) return;
+        int srcIdx = nb.Sections.FindIndex(s => s.Id == draggedSectionId);
+        int dstIdx = nb.Sections.FindIndex(s => s.Id == targetSectionId);
+        if (srcIdx < 0 || dstIdx < 0 || srcIdx == dstIdx) return;
+
+        var moving = nb.Sections[srcIdx];
+        nb.Sections.RemoveAt(srcIdx);
+        int newDstIdx = nb.Sections.FindIndex(s => s.Id == targetSectionId);
+        int insertIdx = insertBefore ? newDstIdx : newDstIdx + 1;
+        insertIdx = Math.Clamp(insertIdx, 0, nb.Sections.Count);
+        nb.Sections.Insert(insertIdx, moving);
+
+        for (int i = 0; i < nb.Sections.Count; i++)
+        {
+            nb.Sections[i].SortOrder = i;
+        }
+
+        _repository.SaveNotebookSectionOrder(nb.Id, nb.Sections);
+        RebuildNotebooksTree();
+    }
+
+    private void SetSingleSelectedPage(NotePage? page)
+    {
+        _selectedPageIds.Clear();
+        if (page != null)
+        {
+            _selectedPageIds.Add(page.Id);
+            _pageSelectionAnchorId = page.Id;
+        }
+        else
+        {
+            _pageSelectionAnchorId = null;
+        }
+    }
+
+    private List<NotePage> GetSelectedPagesInSectionOrder(NotePage? fallbackPage = null)
+    {
+        if (_currentSection == null) return [];
+        var list = new List<NotePage>();
+        if (_selectedPageIds.Count > 0)
+        {
+            foreach (var p in _currentSection.Pages)
+            {
+                if (_selectedPageIds.Contains(p.Id))
+                {
+                    list.Add(p);
+                }
+            }
+        }
+        if (list.Count == 0)
+        {
+            var fb = fallbackPage ?? _currentPage;
+            if (fb != null && _currentSection.Pages.Any(p => p.Id == fb.Id))
+            {
+                list.Add(fb);
+            }
+        }
+        return list;
+    }
+
+    private List<NotePage> ExpandSingleOrMultiSelectionForMove(IReadOnlyList<NotePage> pages)
+    {
+        if (_currentSection == null || pages.Count == 0) return [];
+        // When moving a single page, include its nested subpages (classic OneNote behavior).
+        // When moving an explicit multi-selection, also include any collapsed hidden subpages of selected parents.
+        var included = new HashSet<string>(pages.Select(p => p.Id), StringComparer.Ordinal);
+        if (pages.Count == 1)
+        {
+            int idx = _currentSection.Pages.FindIndex(p => p.Id == pages[0].Id);
+            if (idx >= 0)
+            {
+                var (start, count) = PageHierarchyService.GetSubtreeRange(_currentSection.Pages, idx);
+                for (int i = start; i < start + count; i++)
+                {
+                    included.Add(_currentSection.Pages[i].Id);
+                }
+            }
+        }
+        else
+        {
+            for (int i = 0; i < _currentSection.Pages.Count; i++)
+            {
+                var p = _currentSection.Pages[i];
+                if (included.Contains(p.Id) && _collapsedPageIds.Contains(p.Id))
+                {
+                    var (start, count) = PageHierarchyService.GetSubtreeRange(_currentSection.Pages, i);
+                    for (int k = start; k < start + count; k++)
+                    {
+                        included.Add(_currentSection.Pages[k].Id);
+                    }
+                }
+            }
+        }
+
+        return _currentSection.Pages.Where(p => included.Contains(p.Id)).ToList();
+    }
+
+    private void SelectAllVisiblePages()
+    {
+        if (_currentSection == null || _lastVisiblePages.Count == 0) return;
+        _selectedPageIds.Clear();
+        foreach (var p in _lastVisiblePages)
+        {
+            _selectedPageIds.Add(p.Id);
+        }
+        _pageSelectionAnchorId ??= _currentPage?.Id ?? _lastVisiblePages[0].Id;
+        RebuildPagesList();
+        ShowTransientStatus($"{_selectedPageIds.Count} page{(_selectedPageIds.Count == 1 ? "" : "s")} selected");
+    }
+
+    private void CopySelectedPagesToClipboard(bool isCut, NotePage? fallbackPage = null)
+    {
+        if (_currentSection == null) return;
+        var selected = GetSelectedPagesInSectionOrder(fallbackPage);
+        if (selected.Count == 0) return;
+
+        SaveCurrentPageNow();
+        var entries = selected
+            .Select(p => new PageClipboardEntry(p.Id, p.SectionId, p.Title, p.IndentLevel))
+            .ToList();
+        _pageClipboard = new PageClipboardBatch(entries, isCut);
+        RebuildPagesList();
+
+        string verb = isCut ? "Cut" : "Copied";
+        ShowTransientStatus(entries.Count == 1
+            ? $"{verb} \"{entries[0].SourceTitle}\""
+            : $"{verb} {entries.Count} pages");
+    }
+
+    private async Task MovePageIdsToSectionAsync(IReadOnlyList<string> pageIds, Notebook targetNb, Section targetSec)
+    {
+        if (_currentSection == null || _currentSection.Id == targetSec.Id || pageIds.Count == 0) return;
+        var idSet = new HashSet<string>(pageIds, StringComparer.Ordinal);
+        var selected = _currentSection.Pages.Where(p => idSet.Contains(p.Id)).ToList();
+        if (selected.Count == 0) return;
+
+        var moving = ExpandSingleOrMultiSelectionForMove(selected);
+        await MovePagesToSectionAsync(moving, targetNb, targetSec);
+    }
+
+    private async Task MovePagesToSectionAsync(IReadOnlyList<NotePage> movingPages, Notebook targetNb, Section targetSec)
+    {
+        if (_isPageOperationBusy || _currentSection == null || _currentSection.Id == targetSec.Id || movingPages.Count == 0) return;
         SaveCurrentPageNow();
 
-        int idx = _currentSection.Pages.FindIndex(p => p.Id == draggedPageId);
-        if (idx < 0) return;
-
-        var (start, count) = PageHierarchyService.GetSubtreeRange(_currentSection.Pages, idx);
-        if (count <= 0) return;
+        var sourceSec = _currentSection;
+        var movingIds = new HashSet<string>(movingPages.Select(p => p.Id), StringComparer.Ordinal);
+        var moving = sourceSec.Pages.Where(p => movingIds.Contains(p.Id)).ToList();
+        if (moving.Count == 0) return;
 
         // Keep at least one page in source section
-        if (_currentSection.Pages.Count - count < 1)
+        if (sourceSec.Pages.Count - moving.Count < 1)
         {
             AppDialog.ShowInfo(this, "Move Page", "A section must keep at least one page.");
             return;
         }
 
-        var moving = _currentSection.Pages.GetRange(start, count);
-        _currentSection.Pages.RemoveRange(start, count);
-        PageHierarchyService.NormalizeHierarchy(_currentSection.Pages);
-        _repository.SaveSectionPageOrder(_currentSection.Pages);
-        _repository.MovePagesToSection(moving, targetSec.Id);
+        _isPageOperationBusy = true;
+        string prevStatus = TxtSaveStatus.Text;
+        if (moving.Count > 1)
+        {
+            TxtSaveStatus.Text = $"Moving {moving.Count} pages...";
+        }
 
-        ReloadHierarchyAndSelect(targetNb.Id, targetSec.Id, moving[0].Id);
+        try
+        {
+            sourceSec.Pages.RemoveAll(p => movingIds.Contains(p.Id));
+            PageHierarchyService.NormalizeHierarchy(sourceSec.Pages);
+            var remainingSnapshot = sourceSec.Pages.ToList();
+
+            await Task.Run(() =>
+            {
+                _repository.SaveSectionPageOrder(remainingSnapshot);
+                _repository.MovePagesToSection(moving, targetSec.Id);
+            });
+
+            foreach (var p in moving)
+            {
+                targetSec.Pages.Add(p);
+            }
+            PageHierarchyService.NormalizeHierarchy(targetSec.Pages);
+
+            _currentNotebook = targetNb;
+            _currentSection = targetSec;
+            _currentPage = moving[0];
+            _selectedPageIds.Clear();
+            foreach (var p in moving) _selectedPageIds.Add(p.Id);
+            _pageSelectionAnchorId = moving[0].Id;
+
+            RebuildNotebooksTree();
+            RebuildPagesList();
+            LoadSelectedPageDocument();
+            ShowTransientStatus(moving.Count == 1
+                ? $"Moved \"{moving[0].Title}\" to {targetSec.Name}"
+                : $"Moved {moving.Count} pages to {targetSec.Name}");
+        }
+        catch (Exception ex)
+        {
+            TxtSaveStatus.Text = prevStatus;
+            AppDialog.ShowError(this, "Move Page", $"Could not move pages:\n{ex.Message}");
+            ReloadHierarchyAndSelect(targetNb.Id, targetSec.Id, null);
+        }
+        finally
+        {
+            _isPageOperationBusy = false;
+        }
     }
 
     private void RebuildPagesList()
     {
         PagesListPanel.Children.Clear();
+        _touchPageDropTargets.Clear();
         string query = TxtSearchPages.Text?.Trim() ?? string.Empty;
 
-        if (!string.IsNullOrEmpty(query))
+        if (_searchScope != SearchScope.Page && !string.IsNullOrEmpty(query))
         {
-            var matches = new List<(Notebook Nb, Section Sec, NotePage Page, int PdfHits)>();
-            foreach (var nb in _notebooks)
-            {
-                foreach (var sec in nb.Sections)
-                {
-                    foreach (var p in sec.Pages)
-                    {
-                        bool titleMatch = p.Title.Contains(query, StringComparison.OrdinalIgnoreCase);
-                        int pdfHits = _pdfSearchPageMatchCounts.GetValueOrDefault(p.Id, 0);
-                        if (titleMatch || pdfHits > 0)
-                        {
-                            matches.Add((nb, sec, p, pdfHits));
-                        }
-                    }
-                }
-            }
-
-            if (matches.Count == 0)
-            {
-                PagesListPanel.Children.Add(new TextBlock
-                {
-                    Text = _searchCts != null ? "Searching..." : "No matching pages",
-                    Foreground = (Brush)FindResource("TextMutedDark"),
-                    FontSize = 12,
-                    Margin = new Thickness(12, 10, 10, 0)
-                });
-                return;
-            }
-
-            foreach (var (nb, sec, p, pdfHits) in matches)
-            {
-                string sub = pdfHits > 0
-                    ? $"{sec.Name}  •  {pdfHits} {(pdfHits == 1 ? "match" : "matches")}"
-                    : sec.Name;
-                PagesListPanel.Children.Add(CreatePageRow(
-                    p, nb, sec, subtitle: sub,
-                    displayIndex: -1, hasChildren: false, allowDragReorder: false, displayPages: null));
-            }
+            RebuildSearchResultsSidebar(query);
             return;
         }
 
         if (_currentSection == null) return;
 
-        // Context menu on empty area of Pages pane for quick New Page & Paste
+        // Context menu on empty area of Pages pane for quick New Page, Select All & Paste
         var paneCtx = new ContextMenu();
         var miNewPage = new MenuItem { Header = "New Page" };
         miNewPage.Click += (_, _) => BtnAddPage_Click(this, new RoutedEventArgs());
-        var miPasteHere = new MenuItem { Header = "Paste", IsEnabled = _pageClipboard != null };
-        miPasteHere.Click += (_, _) => PastePageAfter(null);
+        var miSelectAll = new MenuItem { Header = "Select All Pages", InputGestureText = "Ctrl+A" };
+        miSelectAll.Click += (_, _) => SelectAllVisiblePages();
+        int clipCount = _pageClipboard?.Entries.Count ?? 0;
+        var miPasteHere = new MenuItem
+        {
+            Header = clipCount > 1 ? $"Paste {clipCount} Pages" : "Paste",
+            InputGestureText = "Ctrl+V",
+            IsEnabled = clipCount > 0
+        };
+        miPasteHere.Click += (_, _) => _ = PastePagesAfterAsync(null);
         paneCtx.Items.Add(miNewPage);
+        paneCtx.Items.Add(miSelectAll);
         paneCtx.Items.Add(miPasteHere);
         PanePages.ContextMenu = paneCtx;
 
@@ -1770,6 +2898,7 @@ public partial class MainWindow : Window
         var displayPages = PageHierarchyService.GetDisplayOrder(_currentSection.Pages, _pageSortMode);
         bool canReorder = _pageSortMode == PageSortMode.None;
 
+        var visiblePages = new List<NotePage>(displayPages.Count);
         int? hiddenBelowIndent = null;
         for (int i = 0; i < displayPages.Count; i++)
         {
@@ -1790,10 +2919,12 @@ public partial class MainWindow : Window
                 hiddenBelowIndent = page.IndentLevel;
             }
 
+            visiblePages.Add(page);
             PagesListPanel.Children.Add(CreatePageRow(
                 page, _currentNotebook, _currentSection, subtitle: null,
                 displayIndex: i, hasChildren: hasChildren, allowDragReorder: canReorder, displayPages: displayPages));
         }
+        _lastVisiblePages = visiblePages;
     }
 
     private Grid CreatePageRow(
@@ -1806,13 +2937,19 @@ public partial class MainWindow : Window
         bool allowDragReorder,
         IReadOnlyList<NotePage>? displayPages)
     {
-        bool isSelected = _currentPage?.Id == page.Id;
+        bool isCurrent = _currentPage?.Id == page.Id;
+        bool isMultiSelected = subtitle == null && _selectedPageIds.Contains(page.Id);
+        bool isHighlighted = isCurrent || isMultiSelected;
+        bool isCutPending = _pageClipboard is { IsCut: true } clip &&
+                            clip.Entries.Any(e => e.SourcePageId == page.Id);
+
         var activeBrush = (Brush)FindResource("BgActiveDark");
         var hoverBrush = (Brush)FindResource("BgHoverDark");
         var primaryText = (Brush)FindResource("TextPrimaryDark");
         var mutedText = (Brush)FindResource("TextMutedDark");
         var accentBrush = (Brush)FindResource("OneNotePurple");
-        var normalBg = isSelected ? activeBrush : Brushes.Transparent;
+        var normalBg = isHighlighted ? activeBrush : Brushes.Transparent;
+        var normalBorder = (isMultiSelected && _selectedPageIds.Count > 1) ? accentBrush : Brushes.Transparent;
         double leftPad = 6 + (subtitle == null ? page.IndentLevel * 20 : 0);
 
         // Outer host holds the top/bottom drop indicator lines + the row border
@@ -1841,9 +2978,9 @@ public partial class MainWindow : Window
             Padding = new Thickness(leftPad, 6, 8, 6),
             Margin = new Thickness(2, 1, 2, 1),
             Background = normalBg,
-            BorderBrush = Brushes.Transparent,
+            BorderBrush = normalBorder,
             BorderThickness = new Thickness(1),
-            Opacity = (_pageClipboard is { IsCut: true } clip && clip.SourcePageId == page.Id) ? 0.5 : 1.0,
+            Opacity = isCutPending ? 0.5 : 1.0,
             Cursor = Cursors.Hand
         };
 
@@ -1886,9 +3023,9 @@ public partial class MainWindow : Window
         titleStack.Children.Add(new TextBlock
         {
             Text = string.IsNullOrWhiteSpace(page.Title) ? "Untitled page" : page.Title,
-            Foreground = isSelected ? primaryText : mutedText,
+            Foreground = isHighlighted ? primaryText : mutedText,
             FontSize = 12.5,
-            FontWeight = isSelected ? FontWeights.SemiBold : FontWeights.Normal,
+            FontWeight = isCurrent ? FontWeights.SemiBold : FontWeights.Normal,
             TextTrimming = TextTrimming.CharacterEllipsis
         });
 
@@ -1912,52 +3049,145 @@ public partial class MainWindow : Window
 
         border.MouseEnter += (_, _) =>
         {
-            if (_currentPage?.Id != page.Id)
+            if (_currentPage?.Id != page.Id && !_selectedPageIds.Contains(page.Id))
                 border.Background = hoverBrush;
         };
         border.MouseLeave += (_, _) =>
         {
-            border.Background = _currentPage?.Id == page.Id
+            border.Background = (_currentPage?.Id == page.Id || _selectedPageIds.Contains(page.Id))
                 ? activeBrush
                 : Brushes.Transparent;
+        };
+
+        // Right-clicking an unselected page selects it; right-clicking inside an existing multi-selection preserves it
+        border.PreviewMouseRightButtonDown += (_, _) =>
+        {
+            PanePages.Focus();
+            if (subtitle == null && !_selectedPageIds.Contains(page.Id))
+            {
+                SetSingleSelectedPage(page);
+                RebuildPagesList();
+            }
         };
 
         // Two separate, clean drag movements:
         // 1. Horizontal slide (left / right inside the page list) -> indent one level deeper or outdent one level up
         // 2. Vertical drag (up / down) or pulling across into Column 1 -> reorder or move into another folder/section
+        // With Pen / Touch, native WM_POINTER in WindowMessageHook handles the 380 ms long-press & drag directly
+        // so ScrollViewer and OLE DoDragDrop can never hijack or break touch/pen dragging.
         if (subtitle == null)
         {
+            _touchPageDropTargets.Add(new TouchPageDropTarget(
+                rowHost, border, normalBorder, page, displayIndex,
+                topDropLine, bottomDropLine, allowDragReorder, displayPages, isCutPending));
+            Stylus.SetIsPressAndHoldEnabled(border, false);
+
+            void CancelPageLongPress()
+            {
+                if (_pageLongPressTimer != null)
+                {
+                    _pageLongPressTimer.Stop();
+                    _pageLongPressTimer = null;
+                }
+                if (_pageLongPressBorder != null)
+                {
+                    _pageLongPressBorder.BorderThickness = new Thickness(1);
+                    if (_pageLongPressRestoreBorderBrush != null)
+                    {
+                        _pageLongPressBorder.BorderBrush = _pageLongPressRestoreBorderBrush;
+                    }
+                    _pageLongPressBorder = null;
+                    _pageLongPressRestoreBorderBrush = null;
+                }
+                _pageLongPressArmed = false;
+            }
+
             void BeginVerticalOrFolderDrag()
             {
+                CancelPageLongPress();
                 _pageDragMode = PageDragMode.VerticalOrFolder;
                 border.RenderTransform = null;
-                border.BorderBrush = Brushes.Transparent;
+                border.BorderBrush = normalBorder;
                 border.Opacity = 0.45;
                 try
                 {
                     var data = new DataObject();
                     data.SetData("BetterNotesPageId", page.Id);
+                    if (_selectedPageIds.Count > 1 && _selectedPageIds.Contains(page.Id))
+                    {
+                        var draggedIds = GetSelectedPagesInSectionOrder(page).Select(p => p.Id).ToArray();
+                        data.SetData("BetterNotesPageIds", draggedIds);
+                    }
                     DragDrop.DoDragDrop(border, data, DragDropEffects.Move);
                 }
                 finally
                 {
-                    border.Opacity = 1.0;
+                    border.Opacity = isCutPending ? 0.5 : 1.0;
                     _pageDragMode = PageDragMode.None;
                     _pageDragCandidate = null;
+                    _pageDragIsStylusOrTouch = false;
+                    _pageLongPressArmed = false;
                 }
+            }
+
+            // Mouse-only drag-and-drop + long-press context menu (skips promoted Touch/Stylus events which use native WM_POINTER)
+            bool mouseLongPressMenuArmed = false;
+            DispatcherTimer? mouseLongPressTimer = null;
+
+            void CancelMouseLongPress()
+            {
+                if (mouseLongPressTimer != null)
+                {
+                    mouseLongPressTimer.Stop();
+                    mouseLongPressTimer = null;
+                }
+                mouseLongPressMenuArmed = false;
             }
 
             border.PreviewMouseLeftButtonDown += (_, e) =>
             {
+                if (e.StylusDevice != null || _activeNativePagePointerId.HasValue) return;
                 if (e.OriginalSource is FrameworkElement fe && fe.TemplatedParent is Button) return;
+                CancelPageLongPress();
+                CancelMouseLongPress();
+
+                // Don't start drag gestures when user is Ctrl+Clicking or Shift+Clicking to multi-select
+                if ((Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) != 0)
+                {
+                    _pageDragCandidate = null;
+                    _pageDragMode = PageDragMode.None;
+                    return;
+                }
+
                 _pageDragStartPoint = e.GetPosition(this);
                 _pageDragCandidate = page;
                 _pageDragMode = PageDragMode.None;
                 _suppressNextPageClick = false;
+                _pageDragIsStylusOrTouch = false;
+                _pageLongPressArmed = true;
+
+                var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(420) };
+                t.Tick += (_, _) =>
+                {
+                    t.Stop();
+                    if (mouseLongPressTimer != t) return;
+                    mouseLongPressTimer = null;
+                    if (Mouse.LeftButton == MouseButtonState.Pressed &&
+                        _pageDragCandidate?.Id == page.Id &&
+                        _pageDragMode == PageDragMode.None)
+                    {
+                        mouseLongPressMenuArmed = true;
+                        border.BorderBrush = accentBrush;
+                        border.BorderThickness = new Thickness(1.6);
+                    }
+                };
+                mouseLongPressTimer = t;
+                t.Start();
             };
 
             border.PreviewMouseMove += (_, e) =>
             {
+                if (e.StylusDevice != null || _pageDragIsStylusOrTouch || _activeNativePagePointerId.HasValue) return;
                 if (e.LeftButton != MouseButtonState.Pressed || _pageDragCandidate?.Id != page.Id)
                 {
                     return;
@@ -1970,12 +3200,17 @@ public partial class MainWindow : Window
                 if (_pageDragMode == PageDragMode.None)
                 {
                     if (Math.Abs(dx) < 8.0 && Math.Abs(dy) < 8.0) return;
+                    CancelMouseLongPress();
+                    border.BorderBrush = normalBorder;
+                    border.BorderThickness = new Thickness(1);
 
-                    bool horizontalDominant = Math.Abs(dx) > Math.Abs(dy) * 1.25;
+                    bool multiSelected = _selectedPageIds.Count > 1 && _selectedPageIds.Contains(page.Id);
+                    bool horizontalDominant = !multiSelected && Math.Abs(dx) > Math.Abs(dy) * 1.25;
                     bool canSlideHorizontally = allowDragReorder && horizontalDominant && !(dx < 0 && page.IndentLevel == 0);
 
                     if (canSlideHorizontally)
                     {
+                        CancelPageLongPress();
                         _pageDragMode = PageDragMode.HorizontalIndent;
                         border.CaptureMouse();
                     }
@@ -1989,7 +3224,9 @@ public partial class MainWindow : Window
                 if (_pageDragMode == PageDragMode.HorizontalIndent && _currentSection != null)
                 {
                     // If user pulls far left into the Notebooks/Sections column, seamlessly hand off to cross-section move
-                    if (_appSettings.LayoutMode == NavigationLayoutMode.LeftVertical && currentPos.X < ColLeft.ActualWidth)
+                    if (_appSettings.SectionsPosition == SectionsPanePosition.Left &&
+                        _appSettings.PagesPosition == PagesPanePosition.Left &&
+                        currentPos.X < ColLeft.ActualWidth)
                     {
                         border.ReleaseMouseCapture();
                         BeginVerticalOrFolderDrag();
@@ -2005,17 +3242,32 @@ public partial class MainWindow : Window
                     else if (dx < 0 && canOutdentLeft) clampedSlide = Math.Max(dx, -24.0);
 
                     border.RenderTransform = new TranslateTransform(clampedSlide, 0);
-                    border.BorderBrush = Math.Abs(clampedSlide) >= 16.0 ? accentBrush : Brushes.Transparent;
+                    border.BorderBrush = Math.Abs(clampedSlide) >= 16.0 ? accentBrush : normalBorder;
                 }
             };
 
             border.PreviewMouseLeftButtonUp += (_, e) =>
             {
+                if (e.StylusDevice != null || _pageDragIsStylusOrTouch || _activeNativePagePointerId.HasValue) return;
+                bool openMenu = mouseLongPressMenuArmed && _pageDragMode == PageDragMode.None;
+                CancelMouseLongPress();
+                CancelPageLongPress();
+                if (openMenu)
+                {
+                    border.BorderBrush = normalBorder;
+                    border.BorderThickness = new Thickness(1);
+                    _suppressNextPageClick = true;
+                    _pageDragCandidate = null;
+                    _pageDragIsStylusOrTouch = false;
+                    OpenPageRowContextMenu(border, page, nb, sec, subtitle != null);
+                    e.Handled = true;
+                    return;
+                }
                 if (_pageDragMode == PageDragMode.HorizontalIndent)
                 {
                     border.ReleaseMouseCapture();
                     border.RenderTransform = null;
-                    border.BorderBrush = Brushes.Transparent;
+                    border.BorderBrush = normalBorder;
                     _suppressNextPageClick = true;
 
                     double dx = e.GetPosition(this).X - _pageDragStartPoint.X;
@@ -2046,6 +3298,7 @@ public partial class MainWindow : Window
                 }
 
                 _pageDragCandidate = null;
+                _pageDragIsStylusOrTouch = false;
             };
         }
 
@@ -2118,92 +3371,180 @@ public partial class MainWindow : Window
                 return;
             }
             CloseSettingsView();
-            if (_currentPage?.Id == page.Id)
+
+            var mods = Keyboard.Modifiers;
+            if (subtitle == null && (mods & ModifierKeys.Shift) != 0 && _lastVisiblePages.Count > 0)
             {
+                string? anchorId = _pageSelectionAnchorId ?? _currentPage?.Id;
+                int anchorIdx = anchorId != null ? _lastVisiblePages.FindIndex(p => p.Id == anchorId) : -1;
+                int clickIdx = _lastVisiblePages.FindIndex(p => p.Id == page.Id);
+                if (clickIdx >= 0)
+                {
+                    if ((mods & ModifierKeys.Control) == 0)
+                    {
+                        _selectedPageIds.Clear();
+                    }
+                    int start = anchorIdx >= 0 ? Math.Min(anchorIdx, clickIdx) : clickIdx;
+                    int end = anchorIdx >= 0 ? Math.Max(anchorIdx, clickIdx) : clickIdx;
+                    for (int k = start; k <= end; k++)
+                    {
+                        _selectedPageIds.Add(_lastVisiblePages[k].Id);
+                    }
+                    if (anchorIdx < 0) _pageSelectionAnchorId = page.Id;
+                    RebuildPagesList();
+                    ShowTransientStatus($"{_selectedPageIds.Count} page{(_selectedPageIds.Count == 1 ? "" : "s")} selected");
+                    PanePages.Focus();
+                    return;
+                }
+            }
+
+            if (subtitle == null && (mods & ModifierKeys.Control) != 0)
+            {
+                if (_selectedPageIds.Count == 0 && _currentPage != null)
+                {
+                    _selectedPageIds.Add(_currentPage.Id);
+                }
+
+                if (_selectedPageIds.Contains(page.Id))
+                {
+                    if (_selectedPageIds.Count > 1)
+                    {
+                        _selectedPageIds.Remove(page.Id);
+                    }
+                }
+                else
+                {
+                    _selectedPageIds.Add(page.Id);
+                }
+                _pageSelectionAnchorId = page.Id;
+                RebuildPagesList();
+                if (_selectedPageIds.Count > 1)
+                {
+                    ShowTransientStatus($"{_selectedPageIds.Count} pages selected");
+                }
                 PanePages.Focus();
                 return;
             }
+
+            bool sectionChanged = (nb != null && _currentNotebook?.Id != nb.Id) ||
+                                  (sec != null && _currentSection?.Id != sec.Id);
+            bool samePage = _currentPage?.Id == page.Id && !sectionChanged;
+            bool hadMultiSelection = _selectedPageIds.Count > 1;
+
+            SetSingleSelectedPage(page);
+
+            if (samePage)
+            {
+                if (hadMultiSelection) RebuildPagesList();
+                PanePages.Focus();
+                return;
+            }
+
             SaveCurrentPageNow();
             if (nb != null) _currentNotebook = nb;
             if (sec != null) _currentSection = sec;
             _currentPage = page;
-            RebuildNotebooksTree();
+            if (sectionChanged)
+            {
+                RebuildNotebooksTree();
+            }
             RebuildPagesList();
             LoadSelectedPageDocument();
             PanePages.Focus();
         };
 
-        var ctx = new ContextMenu();
-
-        var miRename = new MenuItem { Header = "Rename" };
-        miRename.Click += (_, _) => RenamePageViaPrompt(page);
-
-        var miDuplicate = new MenuItem { Header = "Duplicate" };
-        miDuplicate.Click += (_, _) => DuplicatePageInCurrentSection(page);
-
-        var miCopy = new MenuItem { Header = "Copy" };
-        miCopy.Click += (_, _) =>
+        // Lazy context menu: populated on demand when right-clicked so rebuilding hundreds of rows stays instant!
+        var lazyCtx = new ContextMenu();
+        border.ContextMenu = lazyCtx;
+        border.ContextMenuOpening += (_, _) =>
         {
-            SaveCurrentPageNow();
-            _pageClipboard = (page.Id, page.SectionId, page.Title, IsCut: false);
-            RebuildPagesList();
+            PopulatePageRowContextMenu(lazyCtx, page, nb, sec, subtitle != null);
         };
 
-        var miCut = new MenuItem { Header = "Cut" };
-        miCut.Click += (_, _) =>
+        return rowHost;
+    }
+
+    private void PopulatePageRowContextMenu(ContextMenu ctx, NotePage page, Notebook? nb, Section? sec, bool isSearchRow)
+    {
+        ctx.Items.Clear();
+
+        var selectedPages = (!isSearchRow && _selectedPageIds.Count > 1 && _selectedPageIds.Contains(page.Id))
+            ? GetSelectedPagesInSectionOrder(page)
+            : new List<NotePage> { page };
+        int selCount = selectedPages.Count;
+        bool isMulti = selCount > 1;
+
+        if (!isMulti)
         {
-            SaveCurrentPageNow();
-            _pageClipboard = (page.Id, page.SectionId, page.Title, IsCut: true);
-            RebuildPagesList();
-        };
+            var miRename = new MenuItem { Header = "Rename" };
+            miRename.Click += (_, _) => RenamePageViaPrompt(page);
+            ctx.Items.Add(miRename);
+        }
 
-        var miPaste = new MenuItem { Header = "Paste", IsEnabled = _pageClipboard != null };
-        miPaste.Click += (_, _) => PastePageAfter(page);
+        var miDuplicate = new MenuItem { Header = isMulti ? $"Duplicate {selCount} Pages" : "Duplicate" };
+        miDuplicate.Click += (_, _) => _ = DuplicatePagesInCurrentSectionAsync(selectedPages);
+        ctx.Items.Add(miDuplicate);
 
-        var miMove = new MenuItem { Header = "Move..." };
-        miMove.Click += (_, _) => OpenMovePageDialog(page);
+        ctx.Items.Add(new Separator());
 
-        var miCopyLink = new MenuItem { Header = "Copy Link to Page" };
-        miCopyLink.Click += (_, _) =>
+        var miCopy = new MenuItem { Header = isMulti ? $"Copy {selCount} Pages" : "Copy", InputGestureText = "Ctrl+C" };
+        miCopy.Click += (_, _) => CopySelectedPagesToClipboard(isCut: false, fallbackPage: page);
+        ctx.Items.Add(miCopy);
+
+        var miCut = new MenuItem { Header = isMulti ? $"Cut {selCount} Pages" : "Cut", InputGestureText = "Ctrl+X" };
+        miCut.Click += (_, _) => CopySelectedPagesToClipboard(isCut: true, fallbackPage: page);
+        ctx.Items.Add(miCut);
+
+        int clipCount = _pageClipboard?.Entries.Count ?? 0;
+        var miPaste = new MenuItem
         {
-            var ownerNb = nb ?? _currentNotebook;
-            var ownerSec = sec ?? _currentSection;
-            if (ownerNb == null || ownerSec == null) return;
-            string uri = InfiniteCanvasControl.BuildInternalLinkUri(ownerNb.Id, ownerSec.Id, page.Id, page.Title);
-            try { Clipboard.SetText(uri); ShowTransientStatus($"Link to \"{page.Title}\" copied"); } catch { }
+            Header = clipCount > 1 ? $"Paste {clipCount} Pages" : "Paste",
+            InputGestureText = "Ctrl+V",
+            IsEnabled = clipCount > 0
         };
+        miPaste.Click += (_, _) => _ = PastePagesAfterAsync(page);
+        ctx.Items.Add(miPaste);
 
-        var miExportPage = new MenuItem { Header = "Export Page..." };
-        miExportPage.Click += (_, _) =>
+        ctx.Items.Add(new Separator());
+
+        var miMove = new MenuItem { Header = isMulti ? $"Move {selCount} Pages..." : "Move..." };
+        miMove.Click += (_, _) => OpenMovePagesDialog(selectedPages);
+        ctx.Items.Add(miMove);
+
+        if (!isMulti)
         {
-            var ownerNb = nb ?? _currentNotebook;
-            var ownerSec = sec ?? _currentSection;
-            if (ownerNb == null || ownerSec == null) return;
-            OpenExportDialogForScope(ownerNb, ownerSec, page, ExportScope.Page);
-        };
+            var miCopyLink = new MenuItem { Header = "Copy Link to Page" };
+            miCopyLink.Click += (_, _) =>
+            {
+                var ownerNb = nb ?? _currentNotebook;
+                var ownerSec = sec ?? _currentSection;
+                if (ownerNb == null || ownerSec == null) return;
+                string uri = InfiniteCanvasControl.BuildInternalLinkUri(ownerNb.Id, ownerSec.Id, page.Id, page.Title);
+                try { Clipboard.SetText(uri); ShowTransientStatus($"Link to \"{page.Title}\" copied"); } catch { }
+            };
+            ctx.Items.Add(miCopyLink);
+
+            var miExportPage = new MenuItem { Header = "Export Page..." };
+            miExportPage.Click += (_, _) =>
+            {
+                var ownerNb = nb ?? _currentNotebook;
+                var ownerSec = sec ?? _currentSection;
+                if (ownerNb == null || ownerSec == null) return;
+                OpenExportDialogForScope(ownerNb, ownerSec, page, ExportScope.Page);
+            };
+            ctx.Items.Add(miExportPage);
+        }
+
+        ctx.Items.Add(new Separator());
 
         var miDel = new MenuItem
         {
-            Header = "Delete Page",
+            Header = isMulti ? $"Delete {selCount} Pages" : "Delete Page",
+            InputGestureText = "Del",
             Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113))
         };
-        miDel.Click += (_, _) => DeletePage(page);
-
-        ctx.Items.Add(miRename);
-        ctx.Items.Add(miDuplicate);
-        ctx.Items.Add(new Separator());
-        ctx.Items.Add(miCopy);
-        ctx.Items.Add(miCut);
-        ctx.Items.Add(miPaste);
-        ctx.Items.Add(new Separator());
-        ctx.Items.Add(miMove);
-        ctx.Items.Add(miCopyLink);
-        ctx.Items.Add(miExportPage);
-        ctx.Items.Add(new Separator());
+        miDel.Click += (_, _) => _ = DeletePagesAsync(selectedPages);
         ctx.Items.Add(miDel);
-        border.ContextMenu = ctx;
-
-        return rowHost;
     }
 
     private void RenamePageViaPrompt(NotePage page)
@@ -2224,63 +3565,134 @@ public partial class MainWindow : Window
         RebuildPagesList();
     }
 
-    private void DuplicatePageInCurrentSection(NotePage sourcePage)
+    private async Task DuplicatePagesInCurrentSectionAsync(IReadOnlyList<NotePage> sourcePages)
     {
-        if (_currentSection == null) return;
+        if (_isPageOperationBusy || _currentSection == null || sourcePages.Count == 0) return;
         SaveCurrentPageNow();
 
-        string copyTitle = $"{sourcePage.Title} (Copy)";
-        var copy = _repository.DuplicatePage(sourcePage.Id, _currentSection.Id, copyTitle, sourcePage.IndentLevel);
+        var targetSec = _currentSection;
+        var items = sourcePages
+            .Select(p => (p.Id, $"{p.Title} (Copy)", p.IndentLevel))
+            .ToList();
 
-        int insertAfterIdx = _currentSection.Pages.FindIndex(p => p.Id == sourcePage.Id);
-        if (insertAfterIdx >= 0)
+        _isPageOperationBusy = true;
+        string prevStatus = TxtSaveStatus.Text;
+        TxtSaveStatus.Text = items.Count == 1 ? "Duplicating page..." : $"Duplicating {items.Count} pages...";
+
+        try
         {
-            var (_, count) = PageHierarchyService.GetSubtreeRange(_currentSection.Pages, insertAfterIdx);
-            int targetIdx = Math.Clamp(insertAfterIdx + count, 0, _currentSection.Pages.Count);
-            _currentSection.Pages.Insert(targetIdx, copy);
-            PageHierarchyService.NormalizeHierarchy(_currentSection.Pages);
-            _repository.SaveSectionPageOrder(_currentSection.Pages);
-        }
+            var copies = await Task.Run(() => _repository.DuplicatePages(items, targetSec.Id));
+            if (copies.Count == 0) return;
 
-        ReloadHierarchyAndSelect(_currentNotebook?.Id, _currentSection.Id, copy.Id);
+            var lastSrc = sourcePages[^1];
+            int insertAfterIdx = targetSec.Pages.FindIndex(p => p.Id == lastSrc.Id);
+            int targetIdx = targetSec.Pages.Count;
+            if (insertAfterIdx >= 0)
+            {
+                var (_, count) = PageHierarchyService.GetSubtreeRange(targetSec.Pages, insertAfterIdx);
+                targetIdx = Math.Clamp(insertAfterIdx + count, 0, targetSec.Pages.Count);
+            }
+
+            targetSec.Pages.InsertRange(targetIdx, copies);
+            PageHierarchyService.NormalizeHierarchy(targetSec.Pages);
+            var orderedSnapshot = targetSec.Pages.ToList();
+            await Task.Run(() => _repository.SaveSectionPageOrder(orderedSnapshot));
+
+            _currentPage = copies[0];
+            _selectedPageIds.Clear();
+            foreach (var c in copies) _selectedPageIds.Add(c.Id);
+            _pageSelectionAnchorId = copies[0].Id;
+
+            RebuildPagesList();
+            LoadSelectedPageDocument();
+            ShowTransientStatus(copies.Count == 1 ? "Page duplicated" : $"Duplicated {copies.Count} pages");
+        }
+        catch (Exception ex)
+        {
+            TxtSaveStatus.Text = prevStatus;
+            AppDialog.ShowError(this, "Duplicate Page", $"Could not duplicate page(s):\n{ex.Message}");
+        }
+        finally
+        {
+            _isPageOperationBusy = false;
+        }
     }
 
-    private void PastePageAfter(NotePage? anchorPage)
+    private async Task PastePagesAfterAsync(NotePage? anchorPage)
     {
-        if (_pageClipboard is not { } clip || _currentSection == null) return;
+        if (_isPageOperationBusy || _pageClipboard is not { Entries.Count: > 0 } clip || _currentSection == null) return;
         SaveCurrentPageNow();
+
+        var targetSec = _currentSection;
+        var targetNb = _currentNotebook;
 
         if (!clip.IsCut)
         {
-            // Copy -> insert duplicate into current section right after anchorPage
-            int targetIndent = anchorPage?.IndentLevel ?? 0;
-            string title = clip.SourceSectionId == _currentSection.Id
-                ? $"{clip.SourceTitle} (Copy)"
-                : clip.SourceTitle;
-            var copy = _repository.DuplicatePage(clip.SourcePageId, _currentSection.Id, title, targetIndent);
-
-            if (anchorPage != null)
+            // Copy -> duplicate all clipboard entries into current section, preserving relative indentation
+            int anchorIndent = anchorPage?.IndentLevel ?? 0;
+            int minSrcIndent = clip.Entries.Min(e => e.IndentLevel);
+            var items = new List<(string SourcePageId, string NewTitle, int IndentLevel)>(clip.Entries.Count);
+            foreach (var entry in clip.Entries)
             {
-                int idx = _currentSection.Pages.FindIndex(p => p.Id == anchorPage.Id);
-                if (idx >= 0)
-                {
-                    var (_, count) = PageHierarchyService.GetSubtreeRange(_currentSection.Pages, idx);
-                    int insertIdx = Math.Clamp(idx + count, 0, _currentSection.Pages.Count);
-                    _currentSection.Pages.Insert(insertIdx, copy);
-                    PageHierarchyService.NormalizeHierarchy(_currentSection.Pages);
-                    _repository.SaveSectionPageOrder(_currentSection.Pages);
-                }
+                string title = entry.SourceSectionId == targetSec.Id
+                    ? $"{entry.SourceTitle} (Copy)"
+                    : entry.SourceTitle;
+                int indent = Math.Clamp(anchorIndent + (entry.IndentLevel - minSrcIndent), 0, 2);
+                items.Add((entry.SourcePageId, title, indent));
             }
 
-            ReloadHierarchyAndSelect(_currentNotebook?.Id, _currentSection.Id, copy.Id);
+            _isPageOperationBusy = true;
+            string prevStatus = TxtSaveStatus.Text;
+            TxtSaveStatus.Text = items.Count == 1 ? "Pasting page..." : $"Pasting {items.Count} pages...";
+
+            try
+            {
+                var copies = await Task.Run(() => _repository.DuplicatePages(items, targetSec.Id));
+                if (copies.Count == 0) return;
+
+                int insertIdx = targetSec.Pages.Count;
+                if (anchorPage != null)
+                {
+                    int idx = targetSec.Pages.FindIndex(p => p.Id == anchorPage.Id);
+                    if (idx >= 0)
+                    {
+                        var (_, count) = PageHierarchyService.GetSubtreeRange(targetSec.Pages, idx);
+                        insertIdx = Math.Clamp(idx + count, 0, targetSec.Pages.Count);
+                    }
+                }
+
+                targetSec.Pages.InsertRange(insertIdx, copies);
+                PageHierarchyService.NormalizeHierarchy(targetSec.Pages);
+                var orderedSnapshot = targetSec.Pages.ToList();
+                await Task.Run(() => _repository.SaveSectionPageOrder(orderedSnapshot));
+
+                _currentPage = copies[0];
+                _selectedPageIds.Clear();
+                foreach (var c in copies) _selectedPageIds.Add(c.Id);
+                _pageSelectionAnchorId = copies[0].Id;
+
+                RebuildPagesList();
+                LoadSelectedPageDocument();
+                ShowTransientStatus(copies.Count == 1 ? "Page pasted" : $"Pasted {copies.Count} pages");
+            }
+            catch (Exception ex)
+            {
+                TxtSaveStatus.Text = prevStatus;
+                AppDialog.ShowError(this, "Paste Page", $"Could not paste page(s):\n{ex.Message}");
+            }
+            finally
+            {
+                _isPageOperationBusy = false;
+            }
             return;
         }
 
-        // Cut -> move the cut page (and its subpages) into current section
+        // Cut -> move all cut pages into current section
+        string sourceSecId = clip.Entries[0].SourceSectionId;
         Section? sourceSec = null;
         foreach (var nb in _notebooks)
         {
-            sourceSec = nb.Sections.FirstOrDefault(s => s.Id == clip.SourceSectionId);
+            sourceSec = nb.Sections.FirstOrDefault(s => s.Id == sourceSecId);
             if (sourceSec != null) break;
         }
 
@@ -2290,65 +3702,139 @@ public partial class MainWindow : Window
             return;
         }
 
-        int srcIdx = sourceSec.Pages.FindIndex(p => p.Id == clip.SourcePageId);
-        if (srcIdx < 0)
+        var cutIdSet = new HashSet<string>(clip.Entries.Select(e => e.SourcePageId), StringComparer.Ordinal);
+        var moving = sourceSec.Pages.Where(p => cutIdSet.Contains(p.Id)).ToList();
+        if (moving.Count == 0)
         {
             _pageClipboard = null;
             return;
         }
 
-        var (subStart, subCount) = PageHierarchyService.GetSubtreeRange(sourceSec.Pages, srcIdx);
+        // For a single cut page, preserve OneNote subtree cut behavior
+        if (clip.Entries.Count == 1)
+        {
+            int srcIdx = sourceSec.Pages.FindIndex(p => p.Id == clip.Entries[0].SourcePageId);
+            if (srcIdx >= 0)
+            {
+                var (subStart, subCount) = PageHierarchyService.GetSubtreeRange(sourceSec.Pages, srcIdx);
+                moving = sourceSec.Pages.GetRange(subStart, subCount);
+                cutIdSet = new HashSet<string>(moving.Select(p => p.Id), StringComparer.Ordinal);
+            }
+        }
 
-        if (sourceSec.Id == _currentSection.Id)
+        if (sourceSec.Id == targetSec.Id)
         {
             // Moving within the same section
-            if (anchorPage != null && anchorPage.Id != clip.SourcePageId)
+            if (anchorPage != null && !cutIdSet.Contains(anchorPage.Id))
             {
-                PageHierarchyService.TryMoveSubtree(
-                    _currentSection.Pages,
-                    clip.SourcePageId,
-                    anchorPage.Id,
-                    insertBefore: false,
-                    desiredIndentLevel: anchorPage.IndentLevel);
-                _repository.SaveSectionPageOrder(_currentSection.Pages);
+                if (clip.Entries.Count == 1)
+                {
+                    PageHierarchyService.TryMoveSubtree(
+                        targetSec.Pages,
+                        clip.Entries[0].SourcePageId,
+                        anchorPage.Id,
+                        insertBefore: false,
+                        desiredIndentLevel: anchorPage.IndentLevel);
+                }
+                else
+                {
+                    targetSec.Pages.RemoveAll(p => cutIdSet.Contains(p.Id));
+                    int anchorIdx = targetSec.Pages.FindIndex(p => p.Id == anchorPage.Id);
+                    int insertIdx = anchorIdx >= 0 ? anchorIdx + 1 : targetSec.Pages.Count;
+                    targetSec.Pages.InsertRange(insertIdx, moving);
+                    PageHierarchyService.NormalizeHierarchy(targetSec.Pages);
+                }
+                var orderedSnapshot = targetSec.Pages.ToList();
+                await Task.Run(() => _repository.SaveSectionPageOrder(orderedSnapshot));
             }
             _pageClipboard = null;
-            ReloadHierarchyAndSelect(_currentNotebook?.Id, _currentSection.Id, clip.SourcePageId);
+            _currentPage = moving[0];
+            _selectedPageIds.Clear();
+            foreach (var p in moving) _selectedPageIds.Add(p.Id);
+            _pageSelectionAnchorId = moving[0].Id;
+            RebuildPagesList();
+            LoadSelectedPageDocument();
             return;
         }
 
         // Moving across sections
-        if (sourceSec.Pages.Count - subCount < 1)
+        if (sourceSec.Pages.Count - moving.Count < 1)
         {
             AppDialog.ShowInfo(this, "Paste Page", "Cannot cut the last remaining page of a section.");
             return;
         }
 
-        var moving = sourceSec.Pages.GetRange(subStart, subCount);
-        sourceSec.Pages.RemoveRange(subStart, subCount);
-        PageHierarchyService.NormalizeHierarchy(sourceSec.Pages);
-        _repository.SaveSectionPageOrder(sourceSec.Pages);
-        _repository.MovePagesToSection(moving, _currentSection.Id);
+        _isPageOperationBusy = true;
+        string prevMoveStatus = TxtSaveStatus.Text;
+        if (moving.Count > 1) TxtSaveStatus.Text = $"Moving {moving.Count} pages...";
 
-        _pageClipboard = null;
-        ReloadHierarchyAndSelect(_currentNotebook?.Id, _currentSection.Id, moving[0].Id);
+        try
+        {
+            sourceSec.Pages.RemoveAll(p => cutIdSet.Contains(p.Id));
+            PageHierarchyService.NormalizeHierarchy(sourceSec.Pages);
+            var remainingSource = sourceSec.Pages.ToList();
+
+            await Task.Run(() =>
+            {
+                _repository.SaveSectionPageOrder(remainingSource);
+                _repository.MovePagesToSection(moving, targetSec.Id);
+            });
+
+            int insertIdx = targetSec.Pages.Count;
+            if (anchorPage != null)
+            {
+                int aIdx = targetSec.Pages.FindIndex(p => p.Id == anchorPage.Id);
+                if (aIdx >= 0)
+                {
+                    var (_, count) = PageHierarchyService.GetSubtreeRange(targetSec.Pages, aIdx);
+                    insertIdx = Math.Clamp(aIdx + count, 0, targetSec.Pages.Count);
+                }
+            }
+            targetSec.Pages.InsertRange(insertIdx, moving);
+            PageHierarchyService.NormalizeHierarchy(targetSec.Pages);
+            var orderedTarget = targetSec.Pages.ToList();
+            await Task.Run(() => _repository.SaveSectionPageOrder(orderedTarget));
+
+            _pageClipboard = null;
+            if (targetNb != null) _currentNotebook = targetNb;
+            _currentSection = targetSec;
+            _currentPage = moving[0];
+            _selectedPageIds.Clear();
+            foreach (var p in moving) _selectedPageIds.Add(p.Id);
+            _pageSelectionAnchorId = moving[0].Id;
+
+            RebuildPagesList();
+            LoadSelectedPageDocument();
+            ShowTransientStatus(moving.Count == 1 ? "Page moved" : $"Moved {moving.Count} pages");
+        }
+        catch (Exception ex)
+        {
+            TxtSaveStatus.Text = prevMoveStatus;
+            AppDialog.ShowError(this, "Paste Page", $"Could not move page(s):\n{ex.Message}");
+        }
+        finally
+        {
+            _isPageOperationBusy = false;
+        }
     }
 
-    private void OpenMovePageDialog(NotePage page)
+    private void OpenMovePagesDialog(IReadOnlyList<NotePage> pages)
     {
-        if (_currentSection == null) return;
+        if (_currentSection == null || pages.Count == 0) return;
         SaveCurrentPageNow();
 
-        var dlg = new MovePageDialog(_notebooks, page.Title, _currentSection.Id) { Owner = this };
+        string label = pages.Count == 1 ? pages[0].Title : $"{pages.Count} selected pages";
+        var dlg = new MovePageDialog(_notebooks, label, _currentSection.Id) { Owner = this };
         if (dlg.ShowDialog() == true && dlg.SelectedNotebook != null && dlg.SelectedSection != null)
         {
-            MovePageSubtreeToSection(page.Id, dlg.SelectedNotebook, dlg.SelectedSection);
+            var moving = ExpandSingleOrMultiSelectionForMove(pages);
+            _ = MovePagesToSectionAsync(moving, dlg.SelectedNotebook, dlg.SelectedSection);
         }
     }
 
     // ==================== PAGE DOCUMENT LOADING & SAVING ====================
 
-    private void LoadSelectedPageDocument()
+    private void LoadSelectedPageDocument(PageDocument? preloadedDoc = null)
     {
         if (_currentPage == null)
         {
@@ -2370,7 +3856,7 @@ public partial class MainWindow : Window
             TxtPageTime.Text = localCreated.ToString("HH:mm", CultureInfo.CurrentCulture);
             TxtWindowTitle.Text = $"{_currentPage.Title}  -  BetterNotes";
 
-            var doc = _repository.LoadPageDocument(_currentPage.Id);
+            var doc = preloadedDoc ?? _repository.LoadPageDocument(_currentPage.Id);
             _canvas.LoadDocument(doc);
             _widgetsLayer.BindDocument(doc, _canvas.Camera);
             ApplyPagePaperTheme(doc.PagePaperColorArgb);
@@ -2382,10 +3868,28 @@ public partial class MainWindow : Window
             string activeQuery = TxtSearchPages.Text?.Trim() ?? string.Empty;
             if (!string.IsNullOrEmpty(activeQuery))
             {
-                _ = HighlightCurrentPagePdfMatchesAsync(activeQuery);
+                if (_searchScope == SearchScope.Page)
+                {
+                    LaunchSearchFromUi(activeQuery);
+                }
+                else
+                {
+                    // Keep the ongoing Section/Notebook scan running untouched — just highlight this newly opened page!
+                    // Pass FTS-matched PDF page indices directly so pdfium.dll only opens matching pages!
+                    var snap = CreateCurrentPageSnapshot();
+                    if (snap != null)
+                    {
+                        _currentPageSearchFinished = false;
+                        var matchedPdfs = _searchPageSummaries.TryGetValue(_currentPage.Id, out var existingSum)
+                            ? existingSum.MatchedPdfPages
+                            : null;
+                        _searchEngine.RequestHighlightForOpenedPage(
+                            _activeSearchGen, activeQuery, _appSettings.EnableHandwritingSearch, snap, matchedPdfs);
+                    }
+                }
             }
 
-            // Remember last opened notebook/section/page (skip while temporarily browsing in Link Position Picker)
+            // Remember last opened notebook/section/page asynchronously (debounced so rapid page switching never stalls on SQLite!)
             if (_linkPickerSession == null && _currentNotebook != null && _currentSection != null)
             {
                 if (_appSettings.LastOpenedNotebookId != _currentNotebook.Id ||
@@ -2395,7 +3899,7 @@ public partial class MainWindow : Window
                     _appSettings.LastOpenedNotebookId = _currentNotebook.Id;
                     _appSettings.LastOpenedSectionId = _currentSection.Id;
                     _appSettings.LastOpenedPageId = _currentPage.Id;
-                    try { _repository.SaveAppSettings(_appSettings); } catch { }
+                    ScheduleSaveLastOpenedSettings();
                 }
             }
             else if (_linkPickerSession != null)
@@ -2407,6 +3911,26 @@ public partial class MainWindow : Window
         {
             _isLoadingUi = false;
         }
+    }
+
+    private void ScheduleSaveLastOpenedSettings()
+    {
+        _saveLastOpenedCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _saveLastOpenedCts = cts;
+        var token = cts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(500, token);
+                if (!token.IsCancellationRequested)
+                {
+                    _repository.SaveAppSettings(_appSettings);
+                }
+            }
+            catch { }
+        }, token);
     }
 
     private void MigrateLegacyPdfsInBackground(string pageId, PageDocument doc)
@@ -2524,6 +4048,7 @@ public partial class MainWindow : Window
         try
         {
             _repository.SavePageDocument(_canvas.Document);
+            _currentPage.UpdatedAtUtc = DateTime.UtcNow;
             _hasUnsavedChanges = false;
             TxtSaveStatus.Text = "Saved";
         }
@@ -2636,6 +4161,7 @@ public partial class MainWindow : Window
     {
         ScheduleAutoSave();
         UpdatePdfBadge(_canvas.Document);
+        ScheduleLiveInkIndex();
     }
 
     private void OnCanvasCameraChanged()
@@ -3352,99 +4878,160 @@ public partial class MainWindow : Window
 
     private void SetSidebarVisible(bool visible)
     {
+        Point? beforeWidgetsOrigin = null;
+        if (WidgetsHost.IsVisible && WidgetsHost.ActualWidth > 0)
+        {
+            try { beforeWidgetsOrigin = WidgetsHost.TranslatePoint(new Point(0, 0), this); } catch { }
+        }
+
         _sidebarVisible = visible;
         ApplyNavigationLayout();
+
+        // Keep pinned stopwatches & todo lists at the exact same visual screen position when toggling fullscreen!
+        if (beforeWidgetsOrigin is Point before)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!WidgetsHost.IsVisible || WidgetsHost.ActualWidth <= 0) return;
+                try
+                {
+                    var after = WidgetsHost.TranslatePoint(new Point(0, 0), this);
+                    _widgetsLayer.OffsetPinnedWidgetsBy(before.X - after.X, before.Y - after.Y);
+                }
+                catch { }
+            }, DispatcherPriority.Loaded);
+        }
     }
 
     private void ApplyNavigationLayout()
     {
         _appSettings.EnsureLayoutNormalized();
+        _appSettings.NormalizeWidgetDefaults();
         var secPos = _appSettings.SectionsPosition;
         var pgPos = _appSettings.PagesPosition;
         bool sectionsOnTop = secPos == SectionsPanePosition.Top;
+        double nbWidth = _appSettings.NotebooksPaneWidth;
+        double pgWidth = _appSettings.PagesPaneWidth;
 
         TopSectionsBar.Visibility = sectionsOnTop && _sidebarVisible ? Visibility.Visible : Visibility.Collapsed;
         PaneNotebooks.Visibility = !sectionsOnTop && _sidebarVisible ? Visibility.Visible : Visibility.Collapsed;
         PanePages.Visibility = _sidebarVisible ? Visibility.Visible : Visibility.Collapsed;
         PagesSettingsFooter.Visibility = sectionsOnTop ? Visibility.Visible : Visibility.Collapsed;
 
+        // Reset column constraints before configuring active layout
+        ColLeft.MinWidth = 0; ColLeft.MaxWidth = double.PositiveInfinity;
+        ColMid.MinWidth = 0; ColMid.MaxWidth = double.PositiveInfinity;
+        ColRight.MinWidth = 0; ColRight.MaxWidth = double.PositiveInfinity;
+
         if (!_sidebarVisible)
         {
             ColLeft.Width = new GridLength(0);
+            ColSplit1.Width = new GridLength(0);
             ColMid.Width = new GridLength(0);
+            ColSplit2.Width = new GridLength(0);
             ColRight.Width = new GridLength(1, GridUnitType.Star);
-            Grid.SetColumn(WorkspaceContentGrid, 2);
+            PaneSplitter1.Visibility = Visibility.Collapsed;
+            PaneSplitter2.Visibility = Visibility.Collapsed;
+            Grid.SetColumn(WorkspaceContentGrid, 4);
         }
         else if (sectionsOnTop)
         {
+            PaneSplitter1.Visibility = Visibility.Visible;
+            PaneSplitter2.Visibility = Visibility.Collapsed;
+            ColSplit1.Width = new GridLength(4);
+            ColSplit2.Width = new GridLength(0);
+            ColRight.Width = new GridLength(0);
+
             if (pgPos == PagesPanePosition.Right)
             {
-                // Content | Pages
+                // Content (0) | Split1 (1) | Pages (2)
+                ColLeft.MinWidth = 240;
                 ColLeft.Width = new GridLength(1, GridUnitType.Star);
-                ColMid.Width = new GridLength(0);
-                ColRight.Width = new GridLength(215);
+                ColMid.MinWidth = 140; ColMid.MaxWidth = 520;
+                ColMid.Width = new GridLength(pgWidth);
                 Grid.SetColumn(WorkspaceContentGrid, 0);
                 Grid.SetColumn(PanePages, 2);
-                PanePages.BorderThickness = new Thickness(1, 0, 0, 0);
+                PanePages.BorderThickness = new Thickness(0);
             }
             else
             {
-                // Pages | Content
-                ColLeft.Width = new GridLength(215);
-                ColMid.Width = new GridLength(0);
-                ColRight.Width = new GridLength(1, GridUnitType.Star);
+                // Pages (0) | Split1 (1) | Content (2)
+                ColLeft.MinWidth = 140; ColLeft.MaxWidth = 520;
+                ColLeft.Width = new GridLength(pgWidth);
+                ColMid.MinWidth = 240;
+                ColMid.Width = new GridLength(1, GridUnitType.Star);
                 Grid.SetColumn(PanePages, 0);
                 Grid.SetColumn(WorkspaceContentGrid, 2);
-                PanePages.BorderThickness = new Thickness(0, 0, 1, 0);
+                PanePages.BorderThickness = new Thickness(0);
             }
-        }
-        else if (secPos == SectionsPanePosition.Left && pgPos == PagesPanePosition.Left)
-        {
-            // Notebooks | Pages | Content
-            ColLeft.Width = new GridLength(205);
-            ColMid.Width = new GridLength(215);
-            ColRight.Width = new GridLength(1, GridUnitType.Star);
-            Grid.SetColumn(PaneNotebooks, 0);
-            Grid.SetColumn(PanePages, 1);
-            Grid.SetColumn(WorkspaceContentGrid, 2);
-            PaneNotebooks.BorderThickness = new Thickness(0, 0, 1, 0);
-            PanePages.BorderThickness = new Thickness(0, 0, 1, 0);
-        }
-        else if (secPos == SectionsPanePosition.Left && pgPos == PagesPanePosition.Right)
-        {
-            // Notebooks | Content | Pages
-            ColLeft.Width = new GridLength(205);
-            ColMid.Width = new GridLength(1, GridUnitType.Star);
-            ColRight.Width = new GridLength(215);
-            Grid.SetColumn(PaneNotebooks, 0);
-            Grid.SetColumn(WorkspaceContentGrid, 1);
-            Grid.SetColumn(PanePages, 2);
-            PaneNotebooks.BorderThickness = new Thickness(0, 0, 1, 0);
-            PanePages.BorderThickness = new Thickness(1, 0, 0, 0);
-        }
-        else if (secPos == SectionsPanePosition.Right && pgPos == PagesPanePosition.Left)
-        {
-            // Pages | Content | Notebooks
-            ColLeft.Width = new GridLength(215);
-            ColMid.Width = new GridLength(1, GridUnitType.Star);
-            ColRight.Width = new GridLength(205);
-            Grid.SetColumn(PanePages, 0);
-            Grid.SetColumn(WorkspaceContentGrid, 1);
-            Grid.SetColumn(PaneNotebooks, 2);
-            PanePages.BorderThickness = new Thickness(0, 0, 1, 0);
-            PaneNotebooks.BorderThickness = new Thickness(1, 0, 0, 0);
         }
         else
         {
-            // Content | Pages | Notebooks (Right + Right)
-            ColLeft.Width = new GridLength(1, GridUnitType.Star);
-            ColMid.Width = new GridLength(215);
-            ColRight.Width = new GridLength(205);
-            Grid.SetColumn(WorkspaceContentGrid, 0);
-            Grid.SetColumn(PanePages, 1);
-            Grid.SetColumn(PaneNotebooks, 2);
-            PanePages.BorderThickness = new Thickness(1, 0, 1, 0);
-            PaneNotebooks.BorderThickness = new Thickness(0);
+            PaneSplitter1.Visibility = Visibility.Visible;
+            PaneSplitter2.Visibility = Visibility.Visible;
+            ColSplit1.Width = new GridLength(4);
+            ColSplit2.Width = new GridLength(4);
+
+            if (secPos == SectionsPanePosition.Left && pgPos == PagesPanePosition.Left)
+            {
+                // Notebooks (0) | Split1 (1) | Pages (2) | Split2 (3) | Content (4)
+                ColLeft.MinWidth = 130; ColLeft.MaxWidth = 480;
+                ColLeft.Width = new GridLength(nbWidth);
+                ColMid.MinWidth = 140; ColMid.MaxWidth = 520;
+                ColMid.Width = new GridLength(pgWidth);
+                ColRight.MinWidth = 240;
+                ColRight.Width = new GridLength(1, GridUnitType.Star);
+                Grid.SetColumn(PaneNotebooks, 0);
+                Grid.SetColumn(PanePages, 2);
+                Grid.SetColumn(WorkspaceContentGrid, 4);
+                PaneNotebooks.BorderThickness = new Thickness(0);
+                PanePages.BorderThickness = new Thickness(0);
+            }
+            else if (secPos == SectionsPanePosition.Left && pgPos == PagesPanePosition.Right)
+            {
+                // Notebooks (0) | Split1 (1) | Content (2) | Split2 (3) | Pages (4)
+                ColLeft.MinWidth = 130; ColLeft.MaxWidth = 480;
+                ColLeft.Width = new GridLength(nbWidth);
+                ColMid.MinWidth = 240;
+                ColMid.Width = new GridLength(1, GridUnitType.Star);
+                ColRight.MinWidth = 140; ColRight.MaxWidth = 520;
+                ColRight.Width = new GridLength(pgWidth);
+                Grid.SetColumn(PaneNotebooks, 0);
+                Grid.SetColumn(WorkspaceContentGrid, 2);
+                Grid.SetColumn(PanePages, 4);
+                PaneNotebooks.BorderThickness = new Thickness(0);
+                PanePages.BorderThickness = new Thickness(0);
+            }
+            else if (secPos == SectionsPanePosition.Right && pgPos == PagesPanePosition.Left)
+            {
+                // Pages (0) | Split1 (1) | Content (2) | Split2 (3) | Notebooks (4)
+                ColLeft.MinWidth = 140; ColLeft.MaxWidth = 520;
+                ColLeft.Width = new GridLength(pgWidth);
+                ColMid.MinWidth = 240;
+                ColMid.Width = new GridLength(1, GridUnitType.Star);
+                ColRight.MinWidth = 130; ColRight.MaxWidth = 480;
+                ColRight.Width = new GridLength(nbWidth);
+                Grid.SetColumn(PanePages, 0);
+                Grid.SetColumn(WorkspaceContentGrid, 2);
+                Grid.SetColumn(PaneNotebooks, 4);
+                PanePages.BorderThickness = new Thickness(0);
+                PaneNotebooks.BorderThickness = new Thickness(0);
+            }
+            else
+            {
+                // Content (0) | Split1 (1) | Pages (2) | Split2 (3) | Notebooks (4)
+                ColLeft.MinWidth = 240;
+                ColLeft.Width = new GridLength(1, GridUnitType.Star);
+                ColMid.MinWidth = 140; ColMid.MaxWidth = 520;
+                ColMid.Width = new GridLength(pgWidth);
+                ColRight.MinWidth = 130; ColRight.MaxWidth = 480;
+                ColRight.Width = new GridLength(nbWidth);
+                Grid.SetColumn(WorkspaceContentGrid, 0);
+                Grid.SetColumn(PanePages, 2);
+                Grid.SetColumn(PaneNotebooks, 4);
+                PanePages.BorderThickness = new Thickness(0);
+                PaneNotebooks.BorderThickness = new Thickness(0);
+            }
         }
 
         BtnRestoreSidebar.Visibility = _sidebarVisible ? Visibility.Collapsed : Visibility.Visible;
@@ -3453,6 +5040,37 @@ public partial class MainWindow : Window
         if (sectionsOnTop)
         {
             RebuildTopSectionTabs();
+        }
+    }
+
+    private void PaneSplitter_DragCompleted(object sender, System.Windows.Controls.Primitives.DragCompletedEventArgs e)
+    {
+        if (!_sidebarVisible) return;
+        bool changed = false;
+
+        if (PaneNotebooks.Visibility == Visibility.Visible && PaneNotebooks.ActualWidth >= 120)
+        {
+            double w = Math.Round(Math.Clamp(PaneNotebooks.ActualWidth, 130.0, 480.0));
+            if (Math.Abs(_appSettings.NotebooksPaneWidth - w) >= 1.0)
+            {
+                _appSettings.NotebooksPaneWidth = w;
+                changed = true;
+            }
+        }
+
+        if (PanePages.Visibility == Visibility.Visible && PanePages.ActualWidth >= 130)
+        {
+            double w = Math.Round(Math.Clamp(PanePages.ActualWidth, 140.0, 520.0));
+            if (Math.Abs(_appSettings.PagesPaneWidth - w) >= 1.0)
+            {
+                _appSettings.PagesPaneWidth = w;
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            try { _repository.SaveAppSettings(_appSettings); } catch { }
         }
     }
 
@@ -3517,7 +5135,8 @@ public partial class MainWindow : Window
                 originY: originY,
                 embeddedAssetId: embeddedAssetId);
 
-            string previousTitle = _currentPage.Title;
+            var targetPage = _currentPage;
+            string previousTitle = targetPage.Title;
             string? autoTitle = null;
             if (_appSettings.AutoNamePageFromPdf && IsDefaultPageTitle(previousTitle))
             {
@@ -3531,20 +5150,44 @@ public partial class MainWindow : Window
             Action? onExecTitle = autoTitle != null
                 ? () =>
                 {
+                    targetPage.Title = autoTitle;
+                    _repository.RenamePage(targetPageId, autoTitle);
                     if (_currentPage != null && _currentPage.Id == targetPageId)
                     {
-                        TxtPageTitle.Text = autoTitle;
+                        _isLoadingUi = true;
+                        try
+                        {
+                            TxtPageTitle.Text = autoTitle;
+                            TxtWindowTitle.Text = $"{autoTitle}  -  BetterNotes";
+                        }
+                        finally
+                        {
+                            _isLoadingUi = false;
+                        }
                     }
+                    RebuildPagesList();
                 }
                 : null;
 
             Action? onUndoTitle = autoTitle != null
                 ? () =>
                 {
+                    targetPage.Title = previousTitle;
+                    _repository.RenamePage(targetPageId, previousTitle);
                     if (_currentPage != null && _currentPage.Id == targetPageId)
                     {
-                        TxtPageTitle.Text = previousTitle;
+                        _isLoadingUi = true;
+                        try
+                        {
+                            TxtPageTitle.Text = previousTitle;
+                            TxtWindowTitle.Text = $"{previousTitle}  -  BetterNotes";
+                        }
+                        finally
+                        {
+                            _isLoadingUi = false;
+                        }
                     }
+                    RebuildPagesList();
                 }
                 : null;
 
@@ -3714,8 +5357,15 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(title)) return true;
         string t = title.Trim();
         return t.Equals("Untitled page", StringComparison.OrdinalIgnoreCase) ||
+               t.StartsWith("Untitled page (", StringComparison.OrdinalIgnoreCase) ||
                t.Equals("Untitled", StringComparison.OrdinalIgnoreCase) ||
                t.Equals("New page", StringComparison.OrdinalIgnoreCase) ||
+               t.StartsWith("New page (", StringComparison.OrdinalIgnoreCase) ||
+               t.Equals("Unbenannte Seite", StringComparison.OrdinalIgnoreCase) ||
+               t.StartsWith("Unbenannte Seite (", StringComparison.OrdinalIgnoreCase) ||
+               t.Equals("Neue Seite", StringComparison.OrdinalIgnoreCase) ||
+               t.Equals("Page 1", StringComparison.OrdinalIgnoreCase) ||
+               t.Equals("Seite 1", StringComparison.OrdinalIgnoreCase) ||
                t.Equals("Welcome", StringComparison.OrdinalIgnoreCase) ||
                t.Equals("Welcome to BetterNotes", StringComparison.OrdinalIgnoreCase) ||
                t.Equals("Titel", StringComparison.OrdinalIgnoreCase);
@@ -3771,9 +5421,22 @@ public partial class MainWindow : Window
     {
         SaveCurrentPageNow();
 
-        string initialFolder = !string.IsNullOrWhiteSpace(_currentNotebook?.FilePath)
-            ? (Path.GetDirectoryName(_currentNotebook.FilePath) ?? _repository.DefaultNotebooksFolder)
-            : _repository.DefaultNotebooksFolder;
+        string initialFolder = _repository.DefaultNotebooksFolder;
+        if (_currentNotebook != null && !string.IsNullOrWhiteSpace(_currentNotebook.FilePath))
+        {
+            string? nbDir = Path.GetDirectoryName(_currentNotebook.FilePath);
+            if (!string.IsNullOrWhiteSpace(nbDir))
+            {
+                if (_repository.IsNotebookSplitFormat(_currentNotebook.Id))
+                {
+                    initialFolder = Path.GetDirectoryName(nbDir) ?? nbDir;
+                }
+                else
+                {
+                    initialFolder = nbDir;
+                }
+            }
+        }
 
         var dlg = new NewNotebookDialog($"Notebook {_notebooks.Count + 1}", initialFolder) { Owner = this };
         if (dlg.ShowDialog() != true) return;
@@ -3781,7 +5444,7 @@ public partial class MainWindow : Window
         try
         {
             string color = SectionPalette[_notebooks.Count % SectionPalette.Length];
-            var nb = _repository.CreateNotebookInFolder(dlg.NotebookName, dlg.FolderPath, color);
+            var nb = _repository.CreateNotebookInFolder(dlg.NotebookName, dlg.FolderPath, color, useSplitSections: true);
             var sec = _repository.CreateSection(nb.Id, "New Section", SectionPalette[(_notebooks.Count + 1) % SectionPalette.Length]);
             var page = _repository.CreatePage(sec.Id, "Untitled page");
             _repository.SavePageDocument(CreateDefaultPageDocument(page.Id));
@@ -4198,19 +5861,30 @@ public partial class MainWindow : Window
 
         string color = SectionPalette[nb.Sections.Count % SectionPalette.Length];
         var sec = _repository.CreateSection(nb.Id, name.Trim(), color);
-        var page = _repository.CreatePage(sec.Id, "Untitled page");
-        _repository.SavePageDocument(CreateDefaultPageDocument(page.Id));
+        var defaultDoc = CreateDefaultPageDocument(string.Empty);
+        var page = _repository.CreatePageWithDocument(sec.Id, "Untitled page", defaultDoc);
+        sec.Pages.Add(page);
+        nb.Sections.Add(sec);
         _collapsedNotebookIds.Remove(nb.Id);
         CloseSettingsView();
-        ReloadHierarchyAndSelect(nb.Id, sec.Id, page.Id);
+
+        _currentNotebook = nb;
+        _currentSection = sec;
+        _currentPage = page;
+        SetSingleSelectedPage(page);
+        RebuildNotebooksTree();
+        RebuildPagesList();
+        LoadSelectedPageDocument(preloadedDoc: defaultDoc);
     }
 
     private void RenameSection(Section sec)
     {
         string? name = PromptText("Rename Section", "Section name:", sec.Name);
         if (string.IsNullOrWhiteSpace(name)) return;
-        _repository.RenameSection(sec.Id, name.Trim());
-        ReloadHierarchyAndSelect(_currentNotebook?.Id, sec.Id, _currentPage?.Id);
+        string clean = name.Trim();
+        _repository.RenameSection(sec.Id, clean);
+        sec.Name = clean;
+        RebuildNotebooksTree();
     }
 
     private void ChangeSectionColor(Section sec)
@@ -4241,44 +5915,106 @@ public partial class MainWindow : Window
             return;
         }
 
-        _repository.DeleteSection(sec.Id);
+        _repository.DeleteSection(sec.Id, deferAssetPrune: true);
         _hasUnsavedChanges = false;
-        ReloadHierarchyAndSelect(nb.Id, null, null);
+        int secIdx = nb.Sections.FindIndex(s => s.Id == sec.Id);
+        if (secIdx >= 0) nb.Sections.RemoveAt(secIdx);
+
+        if (_currentSection?.Id == sec.Id)
+        {
+            _currentNotebook = nb;
+            _currentSection = nb.Sections.Count > 0 ? nb.Sections[Math.Clamp(secIdx, 0, nb.Sections.Count - 1)] : null;
+            _currentPage = _currentSection?.Pages.FirstOrDefault();
+            SetSingleSelectedPage(_currentPage);
+            RebuildNotebooksTree();
+            RebuildPagesList();
+            LoadSelectedPageDocument();
+        }
+        else
+        {
+            RebuildNotebooksTree();
+        }
     }
 
     private void BtnAddPage_Click(object sender, RoutedEventArgs e)
     {
-        if (_currentSection == null) return;
+        if (_isPageOperationBusy || _currentSection == null) return;
         SaveCurrentPageNow();
-        var page = _repository.CreatePage(_currentSection.Id, "Untitled page");
-        _repository.SavePageDocument(CreateDefaultPageDocument(page.Id));
+        var defaultDoc = CreateDefaultPageDocument(string.Empty);
+        var page = _repository.CreatePageWithDocument(_currentSection.Id, "Untitled page", defaultDoc);
+        _currentSection.Pages.Add(page);
         CloseSettingsView();
-        ReloadHierarchyAndSelect(_currentNotebook?.Id, _currentSection.Id, page.Id);
+
+        _currentPage = page;
+        SetSingleSelectedPage(page);
+        RebuildPagesList();
+        LoadSelectedPageDocument(preloadedDoc: defaultDoc);
         TxtPageTitle.Focus();
         TxtPageTitle.SelectAll();
     }
 
-    private void DeletePage(NotePage page)
+    private async Task DeletePagesAsync(IReadOnlyList<NotePage> pagesToDelete)
     {
-        if (_currentSection == null) return;
-        if (_currentSection.Pages.Count <= 1)
+        if (_isPageOperationBusy || _currentSection == null || pagesToDelete.Count == 0) return;
+
+        var sec = _currentSection;
+        var deleteSet = new HashSet<string>(pagesToDelete.Select(p => p.Id), StringComparer.Ordinal);
+        var toDelete = sec.Pages.Where(p => deleteSet.Contains(p.Id)).ToList();
+        if (toDelete.Count == 0) return;
+
+        if (sec.Pages.Count - toDelete.Count < 1)
         {
             AppDialog.ShowInfo(this, "Delete Page", "A section must keep at least one page.");
             return;
         }
 
-        if (!AppDialog.ConfirmDelete(
-                this,
-                "Delete Page?",
-                $"Are you sure you want to delete \"{page.Title}\"? All notes and drawings on this page will be permanently removed.",
-                confirmLabel: "Delete Page"))
+        string title = toDelete.Count == 1 ? "Delete Page?" : $"Delete {toDelete.Count} Pages?";
+        string body = toDelete.Count == 1
+            ? $"Are you sure you want to delete \"{toDelete[0].Title}\"? All notes and drawings on this page will be permanently removed."
+            : $"Are you sure you want to delete {toDelete.Count} selected pages? All notes and drawings on these pages will be permanently removed.";
+        string confirmLabel = toDelete.Count == 1 ? "Delete Page" : $"Delete {toDelete.Count} Pages";
+
+        if (!AppDialog.ConfirmDelete(this, title, body, confirmLabel: confirmLabel))
         {
             return;
         }
 
-        _repository.DeletePage(page.Id);
-        _hasUnsavedChanges = false;
-        ReloadHierarchyAndSelect(_currentNotebook?.Id, _currentSection.Id, null);
+        int firstIdx = sec.Pages.FindIndex(p => deleteSet.Contains(p.Id));
+        var ids = toDelete.Select(p => p.Id).ToList();
+
+        _isPageOperationBusy = true;
+        try
+        {
+            if (_currentPage != null && deleteSet.Contains(_currentPage.Id))
+            {
+                _hasUnsavedChanges = false;
+            }
+
+            sec.Pages.RemoveAll(p => deleteSet.Contains(p.Id));
+            PageHierarchyService.NormalizeHierarchy(sec.Pages);
+            var remainingSnapshot = sec.Pages.ToList();
+
+            await Task.Run(() =>
+            {
+                _repository.DeletePages(ids, deferAssetPrune: true);
+                _repository.SaveSectionPageOrder(remainingSnapshot);
+                foreach (var delId in ids) _searchIndexStore.DeletePage(delId);
+            });
+
+            if (_currentPage == null || deleteSet.Contains(_currentPage.Id))
+            {
+                _currentPage = sec.Pages.Count > 0
+                    ? sec.Pages[Math.Clamp(firstIdx, 0, sec.Pages.Count - 1)]
+                    : null;
+            }
+            SetSingleSelectedPage(_currentPage);
+            RebuildPagesList();
+            LoadSelectedPageDocument();
+        }
+        finally
+        {
+            _isPageOperationBusy = false;
+        }
     }
 
     private void BtnSortPages_Click(object sender, RoutedEventArgs e)
@@ -4297,6 +6033,144 @@ public partial class MainWindow : Window
         ToolConfigPopup.IsOpen = true;
     }
 
+    private void WireSearchEngineEvents()
+    {
+        _searchEngine.CurrentPageMatchesReady += (gen, pageId, matches, isFinal) =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (gen != _activeSearchGen || _currentPage?.Id != pageId) return;
+
+                bool hadMatchesBefore = _canvas.PdfSearchMatchCount > 0;
+                _currentPageSearchFinished = isFinal;
+                _canvas.SetPdfSearchMatches(matches, 0, scrollToActive: matches.Count > 0 && !hadMatchesBefore);
+                PdfSearchNavPanel.Visibility = Visibility.Visible;
+                UpdatePdfSearchCounterUi();
+            }, DispatcherPriority.Background);
+        };
+
+        _searchEngine.SearchUiBatchReady += batch =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (batch.Generation != _activeSearchGen) return;
+
+                if (batch.ResetExistingSummaries)
+                {
+                    _searchPageSummaries.Clear();
+                }
+
+                for (int i = 0; i < batch.Summaries.Count; i++)
+                {
+                    var s = batch.Summaries[i];
+                    _searchPageSummaries[s.PageId] = s;
+                }
+
+                _lastSearchStatus = batch.Status;
+                if (batch.Status.IsComplete)
+                {
+                    _currentPageSearchFinished = true;
+                    _searchResultsRefreshTimer.Stop();
+                    if (_searchScope != SearchScope.Page)
+                    {
+                        RebuildPagesList();
+                    }
+                }
+                else if (_searchScope != SearchScope.Page &&
+                         (batch.ResetExistingSummaries || batch.Summaries.Count > 0 || !_searchResultsRefreshTimer.IsEnabled))
+                {
+                    if (batch.ResetExistingSummaries)
+                    {
+                        _searchResultsRefreshTimer.Stop();
+                        RebuildPagesList();
+                    }
+                    else if (!_searchResultsRefreshTimer.IsEnabled)
+                    {
+                        _searchResultsRefreshTimer.Start();
+                    }
+                }
+                UpdatePdfSearchCounterUi();
+            }, DispatcherPriority.Background);
+        };
+    }
+
+    private void ScheduleLiveInkIndex()
+    {
+        if (_currentPage == null || !_appSettings.EnableHandwritingSearch) return;
+        _liveInkIndexTimer.Stop();
+        _liveInkIndexTimer.Start();
+    }
+
+    private void QueueLiveInkIndexForCurrentPage()
+    {
+        var snap = CreateCurrentPageSnapshot();
+        if (snap == null) return;
+        _searchEngine.QueueLivePageIndex(snap, _appSettings.EnableHandwritingSearch);
+    }
+
+    private OpenPageSnapshot? CreateCurrentPageSnapshot()
+    {
+        if (_currentPage == null || _currentSection == null || _currentNotebook == null) return null;
+        return NotebookSearchEngine.CreateOpenPageSnapshot(
+            _canvas.Document,
+            _currentSection.Id,
+            _currentNotebook.Id,
+            _currentPage.Title,
+            _currentPage.UpdatedAtUtc.Ticks);
+    }
+
+    private void BtnSearchScopeOption_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button btn || btn.Tag is not string tag) return;
+        var nextScope = tag switch
+        {
+            "Section" => SearchScope.Section,
+            "Notebook" => SearchScope.Notebook,
+            _ => SearchScope.Page
+        };
+        SetSearchScope(nextScope);
+    }
+
+    private void SetSearchScope(SearchScope scope)
+    {
+        if (_searchScope == scope) return;
+        _searchScope = scope;
+
+        var activeStyle = (Style)FindResource("ActiveRibbonToolButtonStyle");
+        var normalStyle = (Style)FindResource("RibbonToolButtonStyle");
+        var mutedBrush = (Brush)FindResource("TextMutedDark");
+        var primaryBrush = (Brush)FindResource("TextPrimaryDark");
+
+        BtnScopePage.Style = scope == SearchScope.Page ? activeStyle : normalStyle;
+        BtnScopePage.Foreground = scope == SearchScope.Page ? primaryBrush : mutedBrush;
+
+        BtnScopeSection.Style = scope == SearchScope.Section ? activeStyle : normalStyle;
+        BtnScopeSection.Foreground = scope == SearchScope.Section ? primaryBrush : mutedBrush;
+
+        BtnScopeNotebook.Style = scope == SearchScope.Notebook ? activeStyle : normalStyle;
+        BtnScopeNotebook.Foreground = scope == SearchScope.Notebook ? primaryBrush : mutedBrush;
+
+        TxtSearchPlaceholder.Text = scope switch
+        {
+            SearchScope.Section => "Search section (PDF, text & handwriting)...",
+            SearchScope.Notebook => "Search notebook (PDF, text & handwriting)...",
+            _ => "Search page (PDF, text & handwriting)..."
+        };
+
+        string query = TxtSearchPages.Text?.Trim() ?? string.Empty;
+        _searchPageSummaries.Clear();
+        _lastSearchStatus = null;
+
+        if (string.IsNullOrEmpty(query))
+        {
+            RebuildPagesList();
+            return;
+        }
+
+        _searchDebounceTimer.Stop();
+        LaunchSearchFromUi(query);
+    }
+
     private void TxtSearchPages_TextChanged(object sender, TextChangedEventArgs e)
     {
         string query = TxtSearchPages.Text?.Trim() ?? string.Empty;
@@ -4305,8 +6179,10 @@ public partial class MainWindow : Window
             : Visibility.Collapsed;
 
         _searchDebounceTimer.Stop();
+        _searchResultsRefreshTimer.Stop();
         CancelActiveSearch();
-        _pdfSearchPageMatchCounts.Clear();
+        _searchPageSummaries.Clear();
+        _lastSearchStatus = null;
 
         if (string.IsNullOrEmpty(query))
         {
@@ -4317,19 +6193,32 @@ public partial class MainWindow : Window
             return;
         }
 
-        PdfSearchNavPanel.Visibility = Visibility.Visible;
-        TxtPdfSearchCount.Text = "…";
-        BtnPdfSearchPrev.IsEnabled = false;
-        BtnPdfSearchNext.IsEnabled = false;
-        RebuildPagesList();
-        _searchDebounceTimer.Start();
+        // Split debounce: 0 ms instant FTS5 search for >= 3 chars, 55 ms debounce for 1-2 chars
+        if (query.Length >= 3)
+        {
+            LaunchSearchFromUi(query);
+        }
+        else
+        {
+            PdfSearchNavPanel.Visibility = Visibility.Visible;
+            TxtPdfSearchCount.Text = "…";
+            BtnPdfSearchPrev.IsEnabled = false;
+            BtnPdfSearchNext.IsEnabled = false;
+            if (_searchScope != SearchScope.Page) RebuildPagesList();
+            _searchDebounceTimer.Start();
+        }
     }
 
     private void TxtSearchPages_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter)
         {
-            if (_canvas.PdfSearchMatchCount > 0)
+            if (_searchDebounceTimer.IsEnabled)
+            {
+                _searchDebounceTimer.Stop();
+                LaunchSearchFromUi(TxtSearchPages.Text?.Trim() ?? string.Empty);
+            }
+            else if (_canvas.PdfSearchMatchCount > 0)
             {
                 int delta = (Keyboard.Modifiers & ModifierKeys.Shift) != 0 ? -1 : 1;
                 _canvas.SetActivePdfSearchMatch(_canvas.ActivePdfSearchMatchIndex + delta, scrollToMatch: true);
@@ -4367,233 +6256,231 @@ public partial class MainWindow : Window
 
     private void CancelActiveSearch()
     {
-        if (_searchCts != null)
+        _activeSearchGen = _searchEngine.CancelSearch();
+        _currentPageSearchFinished = true;
+    }
+
+    private void LaunchSearchFromUi(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
         {
-            try { _searchCts.Cancel(); } catch { }
-            _searchCts.Dispose();
-            _searchCts = null;
+            CancelActiveSearch();
+            return;
+        }
+
+        _canvas.SyncActiveTextEdit();
+        _searchPageSummaries.Clear();
+        _lastSearchStatus = null;
+        _currentPageSearchFinished = false;
+
+        var currentSnap = CreateCurrentPageSnapshot();
+        var targets = BuildSearchTargetsForScope(_searchScope);
+
+        var request = new SearchRequest(
+            query,
+            _searchScope,
+            _appSettings.EnableHandwritingSearch,
+            currentSnap,
+            targets);
+
+        _activeSearchGen = _searchEngine.StartSearch(request);
+        PdfSearchNavPanel.Visibility = Visibility.Visible;
+        TxtPdfSearchCount.Text = "Searching…";
+        BtnPdfSearchPrev.IsEnabled = false;
+        BtnPdfSearchNext.IsEnabled = false;
+
+        if (_searchScope != SearchScope.Page)
+        {
+            RebuildPagesList();
+        }
+    }
+
+    private List<SearchPageTarget> BuildSearchTargetsForScope(SearchScope scope)
+    {
+        var list = new List<SearchPageTarget>();
+        if (scope == SearchScope.Page)
+        {
+            if (_currentPage != null && _currentSection != null && _currentNotebook != null)
+            {
+                list.Add(new SearchPageTarget(
+                    _currentPage.Id, _currentSection.Id, _currentNotebook.Id,
+                    _currentPage.Title, _currentPage.UpdatedAtUtc.Ticks));
+            }
+            return list;
+        }
+
+        if (scope == SearchScope.Section && _currentSection != null && _currentNotebook != null)
+        {
+            foreach (var p in _currentSection.Pages)
+            {
+                list.Add(new SearchPageTarget(
+                    p.Id, _currentSection.Id, _currentNotebook.Id,
+                    p.Title, p.UpdatedAtUtc.Ticks));
+            }
+            return list;
+        }
+
+        if (scope == SearchScope.Notebook && _currentNotebook != null)
+        {
+            // Scan current section's pages first for fastest perceived responsiveness
+            if (_currentSection != null)
+            {
+                foreach (var p in _currentSection.Pages)
+                {
+                    list.Add(new SearchPageTarget(
+                        p.Id, _currentSection.Id, _currentNotebook.Id,
+                        p.Title, p.UpdatedAtUtc.Ticks));
+                }
+            }
+
+            foreach (var sec in _currentNotebook.Sections)
+            {
+                if (_currentSection != null && sec.Id == _currentSection.Id) continue;
+                foreach (var p in sec.Pages)
+                {
+                    list.Add(new SearchPageTarget(
+                        p.Id, sec.Id, _currentNotebook.Id,
+                        p.Title, p.UpdatedAtUtc.Ticks));
+                }
+            }
+        }
+
+        return list;
+    }
+
+    private void RebuildSearchResultsSidebar(string query)
+    {
+        var status = _lastSearchStatus;
+        bool isScanning = status == null || !status.IsComplete;
+        string scopeLabel = _searchScope == SearchScope.Section ? "section" : "notebook";
+
+        // Collect all matching pages in natural section/page order
+        var matches = new List<(Notebook Nb, Section Sec, NotePage Page, PageSearchSummary Summary)>();
+        var nb = _currentNotebook;
+        if (nb != null)
+        {
+            IEnumerable<Section> sections = _searchScope == SearchScope.Section && _currentSection != null
+                ? [_currentSection]
+                : nb.Sections;
+
+            foreach (var sec in sections)
+            {
+                foreach (var p in sec.Pages)
+                {
+                    if (_searchPageSummaries.TryGetValue(p.Id, out var sum) && sum.HasAnyMatch)
+                    {
+                        matches.Add((nb, sec, p, sum));
+                    }
+                    else if (p.Title.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matches.Add((nb, sec, p, new PageSearchSummary(p.Id, sec.Id, nb.Id, TitleMatch: true, 0, 0, 0)));
+                    }
+                }
+            }
+        }
+
+        // Rank matches by BM25 relevance (lower/more negative score = stronger match: exact PDF/typed > primary ink > alternates)
+        if (matches.Count > 1)
+        {
+            matches.Sort((a, b) =>
+            {
+                int cmpRank = a.Summary.RankScore.CompareTo(b.Summary.RankScore);
+                if (cmpRank != 0) return cmpRank;
+                return b.Summary.TotalContentHits.CompareTo(a.Summary.TotalContentHits);
+            });
+        }
+
+        // Live header banner showing scan progress and total matches
+        int totalHits = matches.Sum(m => m.Summary.TotalContentHits);
+        string headerText = isScanning
+            ? (status != null && status.TotalPages > 0
+                ? $"Searching {scopeLabel} ({status.ScannedPages}/{status.TotalPages})…"
+                : $"Searching {scopeLabel}…")
+            : (matches.Count == 0
+                ? $"No matches in {scopeLabel}"
+                : $"{matches.Count} {(matches.Count == 1 ? "page" : "pages")}" +
+                  (totalHits > 0 ? $"  •  {totalHits} {(totalHits == 1 ? "match" : "matches")}" : string.Empty));
+
+        var headerPanel = new StackPanel { Margin = new Thickness(10, 6, 10, 6) };
+        headerPanel.Children.Add(new TextBlock
+        {
+            Text = headerText,
+            Foreground = (Brush)FindResource(isScanning ? "OneNotePurple" : "TextMutedDark"),
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold
+        });
+        if (isScanning && status != null && status.TotalPages > 0)
+        {
+            headerPanel.Children.Add(new ProgressBar
+            {
+                Minimum = 0,
+                Maximum = status.TotalPages,
+                Value = Math.Clamp(status.ScannedPages, 0, status.TotalPages),
+                Height = 3,
+                Margin = new Thickness(0, 4, 0, 0),
+                BorderThickness = new Thickness(0),
+                Background = (Brush)FindResource("BgInputDark"),
+                Foreground = (Brush)FindResource("OneNotePurple")
+            });
+        }
+        PagesListPanel.Children.Add(headerPanel);
+
+        foreach (var (matchNb, sec, p, sum) in matches)
+        {
+            var parts = new List<string>(4);
+            if (_searchScope == SearchScope.Notebook) parts.Add(sec.Name);
+            if (sum.PdfHits > 0) parts.Add($"{sum.PdfHits} PDF");
+            if (sum.TypedTextHits > 0) parts.Add($"{sum.TypedTextHits} text");
+            if (sum.InkHits > 0) parts.Add($"{sum.InkHits} ink");
+            if (parts.Count == 0 || (parts.Count == 1 && _searchScope == SearchScope.Notebook && sum.TotalContentHits == 0))
+            {
+                parts.Add("Title match");
+            }
+
+            string sub = string.Join("  •  ", parts);
+            PagesListPanel.Children.Add(CreatePageRow(
+                p, matchNb, sec, subtitle: sub,
+                displayIndex: -1, hasChildren: false, allowDragReorder: false, displayPages: null));
         }
     }
 
     private void UpdatePdfSearchCounterUi()
     {
         int count = _canvas.PdfSearchMatchCount;
+        var status = _lastSearchStatus;
+        bool scanningScope = _searchScope != SearchScope.Page && status is { IsComplete: false };
+
         if (count > 0)
         {
-            TxtPdfSearchCount.Text = $"{_canvas.ActivePdfSearchMatchIndex + 1} / {count}";
+            string baseText = $"{_canvas.ActivePdfSearchMatchIndex + 1} / {count}";
+            if (!_currentPageSearchFinished)
+            {
+                baseText += " (+ink…)";
+            }
+            else if (scanningScope && status != null && status.TotalPages > 0)
+            {
+                baseText += $" · {status.ScannedPages}/{status.TotalPages}";
+            }
+            TxtPdfSearchCount.Text = baseText;
             BtnPdfSearchPrev.IsEnabled = true;
             BtnPdfSearchNext.IsEnabled = true;
         }
         else
         {
-            TxtPdfSearchCount.Text = "0 in page";
-            BtnPdfSearchPrev.IsEnabled = false;
-            BtnPdfSearchNext.IsEnabled = false;
-        }
-    }
-
-    private List<PdfSearchMatch> SearchDocumentFast(PageDocument doc, string query, CancellationToken ct)
-    {
-        var matches = new List<PdfSearchMatch>();
-        matches.AddRange(_pdfTextService.SearchDocumentPdfs(doc, query, ct));
-
-        foreach (var note in doc.TextNotes)
-        {
-            ct.ThrowIfCancellationRequested();
-            matches.AddRange(RichTextRenderer.FindTextMatches(note, query));
-        }
-
-        SortMatchesByPosition(matches);
-        return matches;
-    }
-
-    private static void SortMatchesByPosition(List<PdfSearchMatch> matches)
-    {
-        matches.Sort((a, b) =>
-        {
-            int cmpY = a.FocusBoundsWorld.Top.CompareTo(b.FocusBoundsWorld.Top);
-            return cmpY != 0 ? cmpY : a.FocusBoundsWorld.Left.CompareTo(b.FocusBoundsWorld.Left);
-        });
-    }
-
-    private async Task HighlightCurrentPagePdfMatchesAsync(string query)
-    {
-        if (_currentPage == null || string.IsNullOrWhiteSpace(query)) return;
-        _canvas.SyncActiveTextEdit();
-        string pageId = _currentPage.Id;
-        var doc = _canvas.Document;
-        bool includeHandwriting = _appSettings.EnableHandwritingSearch;
-
-        try
-        {
-            // 1. Instant PDF + typed text matches
-            var matches = await Task.Run(() => SearchDocumentFast(doc, query, CancellationToken.None));
-            if (_currentPage?.Id != pageId ||
-                !string.Equals(TxtSearchPages.Text?.Trim(), query, StringComparison.Ordinal))
-            {
-                return;
-            }
-
-            bool willScanHandwriting = includeHandwriting && doc.Strokes.Any(s => s.Tool == InkToolKind.Pen && s.Points.Count > 0);
-            _canvas.SetPdfSearchMatches(matches, 0, scrollToActive: matches.Count > 0);
-            PdfSearchNavPanel.Visibility = Visibility.Visible;
-            if (matches.Count == 0 && willScanHandwriting)
+            if (!_currentPageSearchFinished)
             {
                 TxtPdfSearchCount.Text = "Searching ink…";
-                BtnPdfSearchPrev.IsEnabled = false;
-                BtnPdfSearchNext.IsEnabled = false;
+            }
+            else if (scanningScope && status != null && status.TotalPages > 0)
+            {
+                TxtPdfSearchCount.Text = $"0 here · {status.ScannedPages}/{status.TotalPages}";
             }
             else
             {
-                UpdatePdfSearchCounterUi();
+                TxtPdfSearchCount.Text = _searchScope == SearchScope.Page ? "0 matches" : "0 on page";
             }
-
-            // 2. Optional Windows Ink handwriting matches on this page
-            if (willScanHandwriting)
-            {
-                var inkMatches = await _handwritingSearchService.SearchDocumentAsync(doc, query);
-                if (_currentPage?.Id == pageId &&
-                    string.Equals(TxtSearchPages.Text?.Trim(), query, StringComparison.Ordinal))
-                {
-                    if (inkMatches.Count > 0)
-                    {
-                        bool hadMatchesBefore = matches.Count > 0;
-                        var combined = new List<PdfSearchMatch>(matches.Count + inkMatches.Count);
-                        combined.AddRange(matches);
-                        combined.AddRange(inkMatches);
-                        SortMatchesByPosition(combined);
-                        _canvas.SetPdfSearchMatches(combined, 0, scrollToActive: !hadMatchesBefore);
-                    }
-                    UpdatePdfSearchCounterUi();
-                }
-            }
-        }
-        catch { }
-    }
-
-    private async Task ExecutePdfSearchAsync(string query)
-    {
-        if (string.IsNullOrWhiteSpace(query)) return;
-
-        _canvas.SyncActiveTextEdit();
-        CancelActiveSearch();
-        var cts = new CancellationTokenSource();
-        _searchCts = cts;
-        var ct = cts.Token;
-
-        string? currentPageId = _currentPage?.Id;
-        var currentDoc = _canvas.Document;
-        bool includeHandwriting = _appSettings.EnableHandwritingSearch;
-
-        var allPageIds = _notebooks
-            .SelectMany(nb => nb.Sections)
-            .SelectMany(sec => sec.Pages)
-            .Select(p => p.Id)
-            .ToList();
-
-        try
-        {
-            // 1. Instant highlight on currently open page (PDFs + typed text notes)
-            var currentMatches = await Task.Run(() => SearchDocumentFast(currentDoc, query, ct), ct);
-            if (ct.IsCancellationRequested) return;
-
-            bool willScanCurrentHandwriting = includeHandwriting &&
-                currentDoc.Strokes.Any(s => s.Tool == InkToolKind.Pen && s.Points.Count > 0);
-
-            if (_currentPage?.Id == currentPageId)
-            {
-                _canvas.SetPdfSearchMatches(currentMatches, 0, scrollToActive: currentMatches.Count > 0);
-                if (currentMatches.Count == 0 && willScanCurrentHandwriting)
-                {
-                    TxtPdfSearchCount.Text = "Searching ink…";
-                    BtnPdfSearchPrev.IsEnabled = false;
-                    BtnPdfSearchNext.IsEnabled = false;
-                }
-                else
-                {
-                    UpdatePdfSearchCounterUi();
-                }
-            }
-
-            // 2. Current-page handwriting recognition (cached by stroke fingerprint)
-            if (willScanCurrentHandwriting)
-            {
-                var inkMatches = await _handwritingSearchService.SearchDocumentAsync(currentDoc, query, ct);
-                if (ct.IsCancellationRequested) return;
-
-                if (inkMatches.Count > 0)
-                {
-                    bool hadFastMatches = currentMatches.Count > 0;
-                    currentMatches.AddRange(inkMatches);
-                    SortMatchesByPosition(currentMatches);
-                    if (_currentPage?.Id == currentPageId)
-                    {
-                        _canvas.SetPdfSearchMatches(currentMatches, 0, scrollToActive: !hadFastMatches);
-                    }
-                }
-
-                if (_currentPage?.Id == currentPageId)
-                {
-                    UpdatePdfSearchCounterUi();
-                }
-            }
-
-            // 3. Background scan across all notebook pages (PDF text + typed text notes + optional handwriting)
-            var countsByPage = await Task.Run(async () =>
-            {
-                var map = new Dictionary<string, int>();
-                foreach (var pid in allPageIds)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    if (pid == currentPageId)
-                    {
-                        if (currentMatches.Count > 0) map[pid] = currentMatches.Count;
-                        continue;
-                    }
-
-                    var doc = _repository.LoadPageDocument(pid);
-                    int hits = _pdfTextService.CountDocumentMatches(doc, query, ct);
-                    foreach (var note in doc.TextNotes)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        hits += RichTextRenderer.FindTextMatches(note, query).Count;
-                    }
-                    if (includeHandwriting && doc.Strokes.Any(s => s.Tool == InkToolKind.Pen && s.Points.Count > 0))
-                    {
-                        hits += await _handwritingSearchService.CountDocumentMatchesAsync(doc, query, ct).ConfigureAwait(false);
-                    }
-                    if (hits > 0)
-                    {
-                        map[pid] = hits;
-                    }
-                }
-                return map;
-            }, ct);
-
-            if (ct.IsCancellationRequested) return;
-
-            _pdfSearchPageMatchCounts.Clear();
-            foreach (var kvp in countsByPage)
-            {
-                _pdfSearchPageMatchCounts[kvp.Key] = kvp.Value;
-            }
-
-            if (ReferenceEquals(_searchCts, cts))
-            {
-                _searchCts = null;
-            }
-            RebuildPagesList();
-        }
-        catch (OperationCanceledException)
-        {
-            // Superseded by newer keystroke
-        }
-        catch
-        {
-            if (ReferenceEquals(_searchCts, cts))
-            {
-                _searchCts = null;
-            }
+            BtnPdfSearchPrev.IsEnabled = false;
+            BtnPdfSearchNext.IsEnabled = false;
         }
     }
 
@@ -4620,9 +6507,9 @@ public partial class MainWindow : Window
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        bool typingInTextBox = Keyboard.FocusedElement is TextBox ||
-                               Keyboard.FocusedElement is RichTextBox ||
-                               _canvas.IsEditingText;
+        bool typingInWpfTextBox = Keyboard.FocusedElement is TextBox ||
+                                  Keyboard.FocusedElement is RichTextBox;
+        bool typingInTextBox = typingInWpfTextBox || _canvas.IsEditingText;
         var mods = Keyboard.Modifiers;
 
         if (e.Key == Key.Escape && SettingsHost.Visibility == Visibility.Visible)
@@ -4646,6 +6533,13 @@ public partial class MainWindow : Window
             e.Handled = true;
             return;
         }
+        if (e.Key == Key.Escape && PanePages.IsKeyboardFocusWithin && _selectedPageIds.Count > 1)
+        {
+            SetSingleSelectedPage(_currentPage);
+            RebuildPagesList();
+            e.Handled = true;
+            return;
+        }
 
         if (e.Key == Key.F11)
         {
@@ -4654,9 +6548,16 @@ public partial class MainWindow : Window
             return;
         }
 
+        bool pagesPaneFocused = PanePages.IsKeyboardFocusWithin && SettingsHost.Visibility != Visibility.Visible;
+
         if ((mods & ModifierKeys.Control) != 0)
         {
-            if (e.Key == Key.Z && !typingInTextBox)
+            if (e.Key == Key.A && !typingInTextBox && pagesPaneFocused)
+            {
+                SelectAllVisiblePages();
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Z && !typingInTextBox)
             {
                 if ((mods & ModifierKeys.Shift) != 0) _canvas.Redo();
                 else _canvas.Undo();
@@ -4689,21 +6590,59 @@ public partial class MainWindow : Window
             }
             else if (e.Key == Key.C && !typingInTextBox)
             {
-                if (_canvas.CopySelectionToClipboard())
+                if (_widgetsLayer.HasSelectedWidget && _widgetsLayer.CopySelectedWidgetToClipboard())
+                {
+                    e.Handled = true;
+                }
+                else if (pagesPaneFocused || (!_canvas.HasSelection && _selectedPageIds.Count > 1))
+                {
+                    CopySelectedPagesToClipboard(isCut: false);
+                    e.Handled = true;
+                }
+                else if (_canvas.CopySelectionToClipboard())
                 {
                     e.Handled = true;
                 }
             }
             else if (e.Key == Key.X && !typingInTextBox)
             {
-                if (_canvas.CutSelectionToClipboard())
+                if (_widgetsLayer.HasSelectedWidget && _widgetsLayer.CutSelectedWidgetToClipboard())
+                {
+                    e.Handled = true;
+                }
+                else if (pagesPaneFocused || (!_canvas.HasSelection && _selectedPageIds.Count > 1))
+                {
+                    CopySelectedPagesToClipboard(isCut: true);
+                    e.Handled = true;
+                }
+                else if (_canvas.CutSelectionToClipboard())
                 {
                     e.Handled = true;
                 }
             }
-            else if (e.Key == Key.V && !typingInTextBox)
+            else if (e.Key == Key.D && !typingInTextBox)
             {
-                if (_currentPage != null && _canvas.PasteFromClipboard((bytes, name) => _repository.EmbedImageBytesForPage(_currentPage.Id, bytes, name)))
+                if (_widgetsLayer.HasSelectedWidget && _widgetsLayer.DuplicateSelectedWidget())
+                {
+                    e.Handled = true;
+                }
+            }
+            else if (e.Key == Key.V && !typingInWpfTextBox)
+            {
+                if (pagesPaneFocused && _pageClipboard != null)
+                {
+                    _ = PastePagesAfterAsync(_currentPage);
+                    e.Handled = true;
+                }
+                else if (_currentPage != null && _widgetsLayer.CanPasteWidgetFromClipboard())
+                {
+                    if (_canvas.IsEditingText) _canvas.CommitActiveTextEdit();
+                    if (_widgetsLayer.PasteWidgetFromClipboard(_lastCanvasClickWorld))
+                    {
+                        e.Handled = true;
+                    }
+                }
+                else if (!typingInTextBox && _currentPage != null && _canvas.PasteFromClipboard((bytes, name) => _repository.EmbedImageBytesForPage(_currentPage.Id, bytes, name)))
                 {
                     e.Handled = true;
                 }
@@ -4719,6 +6658,13 @@ public partial class MainWindow : Window
 
         if (!typingInTextBox && mods == ModifierKeys.None)
         {
+            if ((e.Key == Key.Delete || e.Key == Key.Back) && _widgetsLayer.HasSelectedWidget)
+            {
+                _widgetsLayer.DeleteSelectedWidget();
+                e.Handled = true;
+                return;
+            }
+
             if ((e.Key == Key.Delete || e.Key == Key.Back) && _canvas.HasSelection)
             {
                 _canvas.DeleteSelection();
@@ -4731,7 +6677,8 @@ public partial class MainWindow : Window
                 _currentPage != null &&
                 PanePages.IsKeyboardFocusWithin)
             {
-                DeletePage(_currentPage);
+                var selected = GetSelectedPagesInSectionOrder(_currentPage);
+                _ = DeletePagesAsync(selected);
                 e.Handled = true;
                 return;
             }
@@ -4778,12 +6725,24 @@ public partial class MainWindow : Window
         App.ExternalNotesFileReceived -= OnExternalNotesFileReceived;
         _autoSaveTimer?.Stop();
         _searchDebounceTimer?.Stop();
+        _searchResultsRefreshTimer?.Stop();
+        _liveInkIndexTimer?.Stop();
         CancelActiveSearch();
         if (_canvas != null)
         {
             SaveCurrentPageNow();
         }
+        _searchEngine?.Dispose();
+        _searchIndexStore?.Dispose();
         _pdfService?.Dispose();
+    }
+
+    private void PanePages_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.OriginalSource is not TextBox)
+        {
+            PanePages.Focus();
+        }
     }
 
     private static SolidColorBrush ParseBrush(string hex, string fallbackHex)
@@ -4796,6 +6755,15 @@ public partial class MainWindow : Window
         {
             return (SolidColorBrush)new BrushConverter().ConvertFromString(fallbackHex)!;
         }
+    }
+
+    private static Brush GetContrastingTabTextBrush(SolidColorBrush bg)
+    {
+        var c = bg.Color;
+        double luminance = (0.299 * c.R + 0.587 * c.G + 0.114 * c.B) / 255.0;
+        return luminance > 0.68
+            ? new SolidColorBrush(Color.FromRgb(24, 24, 27))
+            : Brushes.White;
     }
 
     private string? PromptText(string title, string label, string defaultValue)
@@ -5335,7 +7303,7 @@ public partial class MainWindow : Window
         _widgetsLayer.AddStopwatchAtViewportCenter();
     }
 
-    private bool IsCanvasPointOverSiblingOverlay(Point canvasLocalPt)
+    private bool IsCanvasPointOverSiblingOverlay(Point canvasLocalPt, InputDeviceKind device, CanvasTool? toolOverride)
     {
         if (_widgetsLayer.HitTestPoint(_canvas, canvasLocalPt))
         {
@@ -5358,6 +7326,20 @@ public partial class MainWindow : Window
         }
         if (BtnRestoreSidebar.Visibility == Visibility.Visible &&
             IsCanvasPointInsideElement(BtnRestoreSidebar, canvasLocalPt, pad: 4.0))
+        {
+            return true;
+        }
+        if (BtnRemovePdf.Visibility == Visibility.Visible &&
+            IsCanvasPointInsideElement(BtnRemovePdf, canvasLocalPt, pad: 4.0))
+        {
+            return true;
+        }
+        // Allow tapping/selecting the Page Title with Pen or Touch when that device is in Select, Pan, or Text mode
+        // (or while the title box is already focused for editing), while letting Pen/Marker draw freely when in ink mode.
+        var effectiveTool = toolOverride ?? _deviceToolState.GetSelection(device).Tool;
+        if (TxtPageTitle.Visibility == Visibility.Visible &&
+            (effectiveTool is CanvasTool.Select or CanvasTool.Pan or CanvasTool.Text || TxtPageTitle.IsKeyboardFocused) &&
+            IsCanvasPointInsideElement(TxtPageTitle, canvasLocalPt, pad: 6.0))
         {
             return true;
         }
@@ -5605,6 +7587,10 @@ public partial class MainWindow : Window
     private void BtnHomePaste_Click(object sender, RoutedEventArgs e)
     {
         if (_currentPage == null) return;
+        if (_widgetsLayer.CanPasteWidgetFromClipboard() && _widgetsLayer.PasteWidgetFromClipboard(_lastCanvasClickWorld))
+        {
+            return;
+        }
         _canvas.PasteFromClipboard((bytes, name) => _repository.EmbedImageBytesForPage(_currentPage.Id, bytes, name), plainTextOnly: false);
     }
 
@@ -5646,8 +7632,17 @@ public partial class MainWindow : Window
         ToolConfigPopup.IsOpen = true;
     }
 
-    private void BtnHomeCut_Click(object sender, RoutedEventArgs e) => _canvas.CutSelectionToClipboard();
-    private void BtnHomeCopy_Click(object sender, RoutedEventArgs e) => _canvas.CopySelectionToClipboard();
+    private void BtnHomeCut_Click(object sender, RoutedEventArgs e)
+    {
+        if (_widgetsLayer.HasSelectedWidget && _widgetsLayer.CutSelectedWidgetToClipboard()) return;
+        _canvas.CutSelectionToClipboard();
+    }
+
+    private void BtnHomeCopy_Click(object sender, RoutedEventArgs e)
+    {
+        if (_widgetsLayer.HasSelectedWidget && _widgetsLayer.CopySelectedWidgetToClipboard()) return;
+        _canvas.CopySelectionToClipboard();
+    }
     private void BtnFormatPainter_Click(object sender, RoutedEventArgs e) => _canvas.ToggleFormatPainter(lockContinuous: false);
 
     private void BtnLayoutSwitcher_Click(object sender, RoutedEventArgs e)
@@ -5793,11 +7788,33 @@ public partial class MainWindow : Window
         BtnTopNotebookPicker.Content = nbPanel;
         BtnTopNotebookPicker.ContextMenu = BuildNotebookContextMenu(_currentNotebook);
 
-        // Build OneNote-style rounded-top coloured section tabs
+        // Build OneNote-style rounded-top coloured section tabs (supports drag-and-drop reordering & page drops!)
+        _touchSectionDropTargets.RemoveAll(t => t.IsTopTab);
+        var tabAccentBrush = (Brush)FindResource("OneNotePurple");
         foreach (var sec in _currentNotebook.Sections)
         {
             bool isActive = _currentSection?.Id == sec.Id;
             var tabBg = ParseBrush(sec.ColorHex, "#394978");
+
+            var tabHost = new Grid { AllowDrop = true, VerticalAlignment = VerticalAlignment.Bottom };
+            var leftDropLine = new Border
+            {
+                Width = 2.5,
+                Background = tabAccentBrush,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Margin = new Thickness(0, 2, 0, 0),
+                Visibility = Visibility.Collapsed,
+                IsHitTestVisible = false
+            };
+            var rightDropLine = new Border
+            {
+                Width = 2.5,
+                Background = tabAccentBrush,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(0, 2, 1, 0),
+                Visibility = Visibility.Collapsed,
+                IsHitTestVisible = false
+            };
 
             var tab = new Border
             {
@@ -5811,11 +7828,12 @@ public partial class MainWindow : Window
                 AllowDrop = true,
                 VerticalAlignment = VerticalAlignment.Bottom
             };
+            Stylus.SetIsPressAndHoldEnabled(tab, false);
 
             tab.Child = new TextBlock
             {
                 Text = sec.Name,
-                Foreground = Brushes.White,
+                Foreground = GetContrastingTabTextBrush(tabBg),
                 FontSize = 12.5,
                 FontWeight = isActive ? FontWeights.Bold : FontWeights.Normal,
                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -5824,26 +7842,138 @@ public partial class MainWindow : Window
 
             var capturedNb = _currentNotebook;
             var capturedSec = sec;
+            _touchSectionDropTargets.Add(new TouchSectionDropTarget(tabHost, tab, Brushes.Transparent, capturedNb, capturedSec, IsTopTab: true));
+
+            void CancelTabLongPress()
+            {
+                if (_sectionLongPressTimer != null)
+                {
+                    _sectionLongPressTimer.Stop();
+                    _sectionLongPressTimer = null;
+                }
+                _sectionLongPressArmed = false;
+            }
+
+            tab.PreviewMouseLeftButtonDown += (_, e) =>
+            {
+                CancelTabLongPress();
+                _sectionDragStartPoint = e.GetPosition(this);
+                _sectionDragCandidate = (capturedNb.Id, capturedSec.Id);
+                _sectionDragIsStylusOrTouch = e.StylusDevice != null;
+                _suppressNextSectionClick = false;
+                if (_sectionDragIsStylusOrTouch)
+                {
+                    _sectionLongPressArmed = false;
+                    var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+                    timer.Tick += (_, _) =>
+                    {
+                        timer.Stop();
+                        if (_sectionLongPressTimer != timer) return;
+                        _sectionLongPressTimer = null;
+                        if (_sectionDragCandidate == (capturedNb.Id, capturedSec.Id) && Mouse.LeftButton == MouseButtonState.Pressed)
+                        {
+                            _sectionLongPressArmed = true;
+                            tab.Opacity = 0.65;
+                        }
+                    };
+                    _sectionLongPressTimer = timer;
+                    timer.Start();
+                }
+                else
+                {
+                    _sectionLongPressArmed = true;
+                }
+            };
+
+            tab.PreviewMouseMove += (_, e) =>
+            {
+                if (e.LeftButton != MouseButtonState.Pressed || _sectionDragCandidate != (capturedNb.Id, capturedSec.Id)) return;
+                var pos = e.GetPosition(this);
+                double dx = pos.X - _sectionDragStartPoint.X;
+                double dy = pos.Y - _sectionDragStartPoint.Y;
+                if (_sectionDragIsStylusOrTouch && !_sectionLongPressArmed)
+                {
+                    if (Math.Abs(dx) > 12.0 || Math.Abs(dy) > 12.0)
+                    {
+                        CancelTabLongPress();
+                        _sectionDragCandidate = null;
+                    }
+                    return;
+                }
+                if (Math.Abs(dx) < 8.0 && Math.Abs(dy) < 8.0) return;
+
+                CancelTabLongPress();
+                _suppressNextSectionClick = true;
+                tab.Opacity = 0.45;
+                try
+                {
+                    var data = new DataObject();
+                    data.SetData("BetterNotesSectionDrag", $"{capturedNb.Id}|{capturedSec.Id}");
+                    DragDrop.DoDragDrop(tab, data, DragDropEffects.Move);
+                }
+                finally
+                {
+                    tab.Opacity = _currentSection?.Id == capturedSec.Id ? 1.0 : 0.88;
+                    _sectionDragCandidate = null;
+                    _sectionDragIsStylusOrTouch = false;
+                    _sectionLongPressArmed = false;
+                }
+            };
+
+            tab.PreviewMouseLeftButtonUp += (_, _) =>
+            {
+                CancelTabLongPress();
+                _sectionDragCandidate = null;
+                _sectionDragIsStylusOrTouch = false;
+            };
 
             tab.MouseEnter += (_, _) => { if (_currentSection?.Id != capturedSec.Id) tab.Opacity = 1.0; };
             tab.MouseLeave += (_, _) => { if (_currentSection?.Id != capturedSec.Id) tab.Opacity = 0.88; };
             tab.MouseLeftButtonUp += (_, _) =>
             {
+                if (_suppressNextSectionClick)
+                {
+                    _suppressNextSectionClick = false;
+                    return;
+                }
                 CloseSettingsView();
                 if (_currentSection?.Id == capturedSec.Id) return;
                 SaveCurrentPageNow();
                 _currentNotebook = capturedNb;
                 _currentSection = capturedSec;
                 _currentPage = capturedSec.Pages.FirstOrDefault();
+                SetSingleSelectedPage(_currentPage);
                 RebuildNotebooksTree();
                 RebuildPagesList();
                 LoadSelectedPageDocument();
             };
 
-            // Allow dropping pages directly onto top section tabs!
-            tab.DragOver += (_, de) =>
+            // Allow dragging tabs horizontally to reorder sections OR dropping pages onto top section tabs!
+            tabHost.DragOver += (_, de) =>
             {
-                if (!de.Data.GetDataPresent("BetterNotesPageId") || _currentSection?.Id == capturedSec.Id)
+                if (de.Data.GetDataPresent("BetterNotesSectionDrag") &&
+                    de.Data.GetData("BetterNotesSectionDrag") is string payload)
+                {
+                    var parts = payload.Split('|');
+                    if (parts.Length == 2 && parts[0] == capturedNb.Id && parts[1] != capturedSec.Id)
+                    {
+                        bool insertBefore = de.GetPosition(tabHost).X < (tabHost.ActualWidth * 0.5);
+                        leftDropLine.Visibility = insertBefore ? Visibility.Visible : Visibility.Collapsed;
+                        rightDropLine.Visibility = insertBefore ? Visibility.Collapsed : Visibility.Visible;
+                        de.Effects = DragDropEffects.Move;
+                        de.Handled = true;
+                        return;
+                    }
+                    leftDropLine.Visibility = Visibility.Collapsed;
+                    rightDropLine.Visibility = Visibility.Collapsed;
+                    de.Effects = DragDropEffects.None;
+                    return;
+                }
+
+                leftDropLine.Visibility = Visibility.Collapsed;
+                rightDropLine.Visibility = Visibility.Collapsed;
+                if ((!de.Data.GetDataPresent("BetterNotesPageId") && !de.Data.GetDataPresent("BetterNotesPageIds")) ||
+                    _currentSection?.Id == capturedSec.Id)
                 {
                     de.Effects = DragDropEffects.None;
                     return;
@@ -5852,13 +7982,41 @@ public partial class MainWindow : Window
                 de.Effects = DragDropEffects.Move;
                 de.Handled = true;
             };
-            tab.Drop += (_, de) =>
+            tabHost.DragLeave += (_, _) =>
             {
-                if (de.Data.GetDataPresent("BetterNotesPageId") &&
-                    de.Data.GetData("BetterNotesPageId") is string pageId &&
-                    _currentSection?.Id != capturedSec.Id)
+                leftDropLine.Visibility = Visibility.Collapsed;
+                rightDropLine.Visibility = Visibility.Collapsed;
+                if (_currentSection?.Id != capturedSec.Id) tab.Opacity = 0.88;
+            };
+            tabHost.Drop += (_, de) =>
+            {
+                leftDropLine.Visibility = Visibility.Collapsed;
+                rightDropLine.Visibility = Visibility.Collapsed;
+                if (de.Data.GetDataPresent("BetterNotesSectionDrag") &&
+                    de.Data.GetData("BetterNotesSectionDrag") is string payload)
                 {
-                    MovePageSubtreeToSection(pageId, capturedNb, capturedSec);
+                    var parts = payload.Split('|');
+                    if (parts.Length == 2 && parts[0] == capturedNb.Id && parts[1] != capturedSec.Id)
+                    {
+                        bool insertBefore = de.GetPosition(tabHost).X < (tabHost.ActualWidth * 0.5);
+                        ReorderSectionInNotebook(capturedNb, parts[1], capturedSec.Id, insertBefore);
+                        de.Handled = true;
+                    }
+                    return;
+                }
+
+                if (_currentSection?.Id == capturedSec.Id) return;
+                if (de.Data.GetDataPresent("BetterNotesPageIds") &&
+                    de.Data.GetData("BetterNotesPageIds") is string[] pageIds &&
+                    pageIds.Length > 0)
+                {
+                    _ = MovePageIdsToSectionAsync(pageIds, capturedNb, capturedSec);
+                    de.Handled = true;
+                }
+                else if (de.Data.GetDataPresent("BetterNotesPageId") &&
+                    de.Data.GetData("BetterNotesPageId") is string pageId)
+                {
+                    _ = MovePageIdsToSectionAsync([pageId], capturedNb, capturedSec);
                     de.Handled = true;
                 }
             };
@@ -5883,7 +8041,10 @@ public partial class MainWindow : Window
             ctx.Items.Add(miDelete);
             tab.ContextMenu = ctx;
 
-            TopSectionTabsPanel.Children.Add(tab);
+            tabHost.Children.Add(tab);
+            tabHost.Children.Add(leftDropLine);
+            tabHost.Children.Add(rightDropLine);
+            TopSectionTabsPanel.Children.Add(tabHost);
         }
     }
 
@@ -5927,15 +8088,19 @@ public partial class MainWindow : Window
                 Margin = new Thickness(0, 1, 0, 1),
                 ContextMenu = BuildNotebookContextMenu(capNb)
             };
-            btn.Click += (_, _) =>
+            btn.Click += async (_, _) =>
             {
                 ToolConfigPopup.IsOpen = false;
                 CloseSettingsView();
-                if (_currentNotebook?.Id == capNb.Id) return;
+                if (_currentNotebook?.Id == capNb.Id && _repository.IsNotebookMounted(capNb.Id)) return;
                 SaveCurrentPageNow();
-                _currentNotebook = capNb;
-                _currentSection = capNb.Sections.FirstOrDefault();
+                var loaded = await EnsureNotebookLoadedAsync(capNb);
+                if (loaded == null) return;
+                _collapsedNotebookIds.Remove(loaded.Id);
+                _currentNotebook = loaded;
+                _currentSection = loaded.Sections.FirstOrDefault();
                 _currentPage = _currentSection?.Pages.FirstOrDefault();
+                SetSingleSelectedPage(_currentPage);
                 RebuildNotebooksTree();
                 RebuildPagesList();
                 LoadSelectedPageDocument();

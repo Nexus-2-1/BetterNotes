@@ -25,14 +25,29 @@ public sealed class HandwritingSearchService
         ulong StrokeFingerprint,
         List<RecognizedInkWord> Words);
 
+    private sealed class InFlightRecognition
+    {
+        public Task<List<RecognizedInkWord>> Task { get; set; } = System.Threading.Tasks.Task.FromResult(new List<RecognizedInkWord>());
+    }
+
     private readonly ConcurrentDictionary<string, CachedPageRecognition> _pageCache = new(StringComparer.Ordinal);
+    private readonly object _inFlightLock = new();
+    private readonly Dictionary<(string PageId, ulong Fingerprint), InFlightRecognition> _inFlightRecognitions = new();
     private readonly SemaphoreSlim _recognizerGate = new(1, 1);
+    private InkRecognizerContainer? _sharedRecognizerContainer;
     private bool _recognizerUnavailable;
     private string? _cachedRecognizerSummary;
+    private int _cacheGeneration;
+    private volatile string? _activePageId;
 
     public void ClearCache()
     {
+        Interlocked.Increment(ref _cacheGeneration);
         _pageCache.Clear();
+        lock (_inFlightLock)
+        {
+            _inFlightRecognitions.Clear();
+        }
     }
 
     public string GetActiveRecognizerSummary()
@@ -96,58 +111,147 @@ public sealed class HandwritingSearchService
 
     /// <summary>
     /// Recognizes all handwritten words on a page (or returns the cached recognition results if strokes
-    /// have not changed). Exposed for diagnostics and testing.
+    /// have not changed). Deduplicates in-flight recognition per (pageId, strokeFingerprint) so typing
+    /// multiple search characters reuses the same background recognition pass without ever calling
+    /// WinRT IAsyncInfo.Cancel() (which deadlocks cross-thread when triggered from the WPF UI thread).
     /// </summary>
     public async Task<List<RecognizedInkWord>> GetOrRecognizePageWordsAsync(PageDocument doc, CancellationToken ct = default)
     {
-        var penStrokes = doc.Strokes
-            .Where(s => s.Tool == InkToolKind.Pen && s.Points.Count > 0)
-            .ToList();
+        // Snapshot the stroke list quickly, then perform ALL fingerprinting, 2D spatial clustering,
+        // and WinRT recognition strictly off the UI thread so large PDFs with thousands of strokes never freeze the app.
+        var strokeSnapshot = doc.Strokes.ToList();
+        string pageId = doc.PageId ?? string.Empty;
+        if (!string.IsNullOrEmpty(pageId))
+        {
+            _activePageId = pageId;
+        }
+
+        // Compute stroke filtering + fingerprint off the UI thread
+        var (penStrokes, fingerprint) = await Task.Run(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var list = new List<InkStroke>(strokeSnapshot.Count);
+            for (int i = 0; i < strokeSnapshot.Count; i++)
+            {
+                var s = strokeSnapshot[i];
+                if (s.Tool == InkToolKind.Pen && !s.IsShape && s.Points.Count > 0)
+                {
+                    var b = s.Bounds;
+                    // Skip giant non-handwriting border/separator strokes that can stress or crash Windows Ink
+                    if (b.Width <= 1400.0 && b.Height <= 1000.0)
+                    {
+                        list.Add(s);
+                    }
+                }
+            }
+            ulong fp = list.Count > 0 ? ComputeStrokeFingerprint(list) : 0UL;
+            return (list, fp);
+        }, ct).ConfigureAwait(false);
 
         if (penStrokes.Count == 0)
         {
             return [];
         }
 
-        ulong fingerprint = ComputeStrokeFingerprint(penStrokes);
-        if (!string.IsNullOrEmpty(doc.PageId) &&
-            _pageCache.TryGetValue(doc.PageId, out var cached) &&
+        if (!string.IsNullOrEmpty(pageId) &&
+            _pageCache.TryGetValue(pageId, out var cached) &&
             cached.StrokeFingerprint == fingerprint)
         {
             return cached.Words;
         }
 
-        var clusters = BuildSpatialClusters(penStrokes);
-        var recognizedWords = new List<RecognizedInkWord>();
-        bool allSucceeded = true;
+        // Deduplicate per (pageId, fingerprint): typing 'k' -> 'kr' -> 'kra' attaches to the same
+        // in-flight page indexing pass, and cancelling a keystroke only cancels WaitAsync(ct) in 0ms!
+        var key = (pageId, fingerprint);
+        Task<List<RecognizedInkWord>> sharedTask;
+        int startGeneration = Volatile.Read(ref _cacheGeneration);
 
-        foreach (var cluster in clusters)
+        lock (_inFlightLock)
         {
-            ct.ThrowIfCancellationRequested();
-            var (clusterWords, succeeded) = await RecognizeClusterAsync(cluster, ct).ConfigureAwait(false);
-            if (_recognizerUnavailable) return [];
-            if (!succeeded) allSucceeded = false;
-            recognizedWords.AddRange(clusterWords);
-        }
-
-        // Sort into natural reading order (top-to-bottom lines, left-to-right within a line)
-        recognizedWords.Sort((a, b) =>
-        {
-            double lineTol = Math.Max(14.0, Math.Min(a.BoundsWorld.Height, b.BoundsWorld.Height) * 0.65);
-            if (Math.Abs(a.BoundsWorld.CenterY - b.BoundsWorld.CenterY) <= lineTol)
+            if (_inFlightRecognitions.TryGetValue(key, out var existing) && !existing.Task.IsCompleted)
             {
-                return a.BoundsWorld.Left.CompareTo(b.BoundsWorld.Left);
+                sharedTask = existing.Task;
             }
-            return a.BoundsWorld.Top.CompareTo(b.BoundsWorld.Top);
-        });
-
-        // Only cache when recognition succeeded cleanly (never cache transient errors as empty)
-        if (allSucceeded && !string.IsNullOrEmpty(doc.PageId))
-        {
-            _pageCache[doc.PageId] = new CachedPageRecognition(fingerprint, recognizedWords);
+            else
+            {
+                var entry = new InFlightRecognition();
+                _inFlightRecognitions[key] = entry;
+                sharedTask = RunPageRecognitionUnboundAsync(pageId, fingerprint, penStrokes, startGeneration, entry);
+                entry.Task = sharedTask;
+            }
         }
 
-        return recognizedWords;
+        return await sharedTask.WaitAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<List<RecognizedInkWord>> RunPageRecognitionUnboundAsync(
+        string pageId,
+        ulong fingerprint,
+        List<InkStroke> penStrokes,
+        int startGeneration,
+        InFlightRecognition entry)
+    {
+        var key = (pageId, fingerprint);
+        try
+        {
+            return await Task.Run(async () =>
+            {
+                var clusters = BuildSpatialClusters(penStrokes, CancellationToken.None);
+                var recognizedWords = new List<RecognizedInkWord>();
+                bool allSucceeded = true;
+
+                foreach (var cluster in clusters)
+                {
+                    // Cooperatively yield/stop between clusters if cache was cleared or user switched pages
+                    if (Volatile.Read(ref _cacheGeneration) != startGeneration)
+                    {
+                        return [];
+                    }
+                    if (!string.IsNullOrEmpty(pageId) &&
+                        !string.IsNullOrEmpty(_activePageId) &&
+                        !string.Equals(_activePageId, pageId, StringComparison.Ordinal))
+                    {
+                        return [];
+                    }
+
+                    var (clusterWords, succeeded) = await RecognizeClusterAsync(cluster).ConfigureAwait(false);
+                    if (_recognizerUnavailable) return [];
+                    if (!succeeded) allSucceeded = false;
+                    recognizedWords.AddRange(clusterWords);
+                }
+
+                // Sort into natural reading order (top-to-bottom lines, left-to-right within a line)
+                recognizedWords.Sort((a, b) =>
+                {
+                    double lineTol = Math.Max(14.0, Math.Min(a.BoundsWorld.Height, b.BoundsWorld.Height) * 0.65);
+                    if (Math.Abs(a.BoundsWorld.CenterY - b.BoundsWorld.CenterY) <= lineTol)
+                    {
+                        return a.BoundsWorld.Left.CompareTo(b.BoundsWorld.Left);
+                    }
+                    return a.BoundsWorld.Top.CompareTo(b.BoundsWorld.Top);
+                });
+
+                // Only cache when recognition succeeded cleanly and cache was not invalidated mid-run
+                if (allSucceeded &&
+                    !string.IsNullOrEmpty(pageId) &&
+                    Volatile.Read(ref _cacheGeneration) == startGeneration)
+                {
+                    _pageCache[pageId] = new CachedPageRecognition(fingerprint, recognizedWords);
+                }
+
+                return recognizedWords;
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_inFlightLock)
+            {
+                if (_inFlightRecognitions.TryGetValue(key, out var current) && ReferenceEquals(current, entry))
+                {
+                    _inFlightRecognitions.Remove(key);
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -245,7 +349,9 @@ public sealed class HandwritingSearchService
                 }
 
                 analyzer.AddDataForStrokes(winStrokes);
-                var analysisResult = await analyzer.AnalyzeAsync().AsTask(ct).ConfigureAwait(false);
+                // Never pass CancellationToken into WinRT AsTask() — WinRT IAsyncInfo.Cancel() can deadlock cross-thread
+                var analysisResult = await analyzer.AnalyzeAsync().AsTask().ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
                 if (analysisResult.Status != InkAnalysisStatus.Updated)
                 {
                     return new List<AnalyzedInkLine>();
@@ -358,7 +464,7 @@ public sealed class HandwritingSearchService
             {
                 _recognizerGate.Release();
             }
-        }, ct).ConfigureAwait(false);
+        }).ConfigureAwait(false);
     }
 
     private async Task<List<RecognizedHandwritingWord>> RecognizeClusterWithStrokeMappingAsync(
@@ -431,10 +537,12 @@ public sealed class HandwritingSearchService
                     return new List<RecognizedHandwritingWord>();
                 }
 
+                // Never pass CancellationToken into WinRT AsTask() — WinRT IAsyncInfo.Cancel() can deadlock cross-thread
                 var results = await recognizerContainer
                     .RecognizeAsync(strokeContainer, InkRecognitionTarget.All)
-                    .AsTask(ct)
+                    .AsTask()
                     .ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
 
                 var words = new List<RecognizedHandwritingWord>(results.Count);
                 foreach (var r in results)
@@ -472,8 +580,7 @@ public sealed class HandwritingSearchService
     }
 
     private async Task<(List<RecognizedInkWord> Words, bool Succeeded)> RecognizeClusterAsync(
-        List<InkStroke> cluster,
-        CancellationToken ct)
+        List<InkStroke> cluster)
     {
         double minX = double.PositiveInfinity;
         double minY = double.PositiveInfinity;
@@ -491,22 +598,26 @@ public sealed class HandwritingSearchService
         // Always offload WinRT recognizer setup + stroke building onto a background ThreadPool thread
         return await Task.Run(async () =>
         {
-            await _recognizerGate.WaitAsync(ct).ConfigureAwait(false);
+            await _recognizerGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                ct.ThrowIfCancellationRequested();
-
                 InkRecognizerContainer recognizerContainer;
                 try
                 {
-                    recognizerContainer = new InkRecognizerContainer();
-                    var recognizers = recognizerContainer.GetRecognizers();
-                    if (recognizers == null || recognizers.Count == 0)
+                    // Reuse a single WinRT InkRecognizerContainer instead of leaking a fresh native COM engine per cluster
+                    if (_sharedRecognizerContainer == null)
                     {
-                        _recognizerUnavailable = true;
-                        return (new List<RecognizedInkWord>(), false);
+                        var created = new InkRecognizerContainer();
+                        var recognizers = created.GetRecognizers();
+                        if (recognizers == null || recognizers.Count == 0)
+                        {
+                            _recognizerUnavailable = true;
+                            return (new List<RecognizedInkWord>(), false);
+                        }
+                        _sharedRecognizerContainer = created;
+                        _cachedRecognizerSummary ??= $"Active recognizer: {recognizers[0].Name}";
                     }
-                    _cachedRecognizerSummary ??= $"Active recognizer: {recognizers[0].Name}";
+                    recognizerContainer = _sharedRecognizerContainer;
                 }
                 catch (Exception ex)
                 {
@@ -520,9 +631,13 @@ public sealed class HandwritingSearchService
 
                 foreach (var s in cluster)
                 {
-                    var winPoints = new List<WinInkPoint>(Math.Max(2, s.Points.Count));
-                    foreach (var pt in s.Points)
+                    int ptCount = s.Points.Count;
+                    // Downsample very long freehand strokes (> 180 pts) so Windows Ink native recognizer never OOMs/crashes
+                    int step = ptCount > 180 ? Math.Max(1, ptCount / 120) : 1;
+                    var winPoints = new List<WinInkPoint>(Math.Min(ptCount, 140));
+                    for (int pi = 0; pi < ptCount; pi += step)
                     {
+                        var pt = s.Points[pi];
                         double lx = Math.Max(0.0, pt.X - offsetX);
                         double ly = Math.Max(0.0, pt.Y - offsetY);
                         if (double.IsNaN(lx) || double.IsNaN(ly) || double.IsInfinity(lx) || double.IsInfinity(ly))
@@ -530,6 +645,16 @@ public sealed class HandwritingSearchService
                             continue;
                         }
                         winPoints.Add(new WinInkPoint(new Point(lx, ly), Math.Clamp(pt.Pressure, 0.05f, 1.0f)));
+                    }
+                    if (step > 1 && ptCount > 1)
+                    {
+                        var lastPt = s.Points[ptCount - 1];
+                        double lx = Math.Max(0.0, lastPt.X - offsetX);
+                        double ly = Math.Max(0.0, lastPt.Y - offsetY);
+                        if (!double.IsNaN(lx) && !double.IsNaN(ly) && !double.IsInfinity(lx) && !double.IsInfinity(ly))
+                        {
+                            winPoints.Add(new WinInkPoint(new Point(lx, ly), Math.Clamp(lastPt.Pressure, 0.05f, 1.0f)));
+                        }
                     }
 
                     if (winPoints.Count == 0) continue;
@@ -550,9 +675,12 @@ public sealed class HandwritingSearchService
                     return (new List<RecognizedInkWord>(), true);
                 }
 
+                // CRITICAL: Never pass CancellationToken into WinRT RecognizeAsync().AsTask() or call
+                // asyncOp.Cancel() — invoking WinRT IAsyncInfo.Cancel() synchronously from cts.Cancel()
+                // on the WPF UI thread causes a permanent cross-thread COM deadlock (AppHangB1)!
                 var results = await recognizerContainer
                     .RecognizeAsync(strokeContainer, InkRecognitionTarget.All)
-                    .AsTask(ct)
+                    .AsTask()
                     .ConfigureAwait(false);
 
                 var words = new List<RecognizedInkWord>(results.Count);
@@ -591,7 +719,7 @@ public sealed class HandwritingSearchService
             {
                 _recognizerGate.Release();
             }
-        }, ct).ConfigureAwait(false);
+        }).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -600,7 +728,7 @@ public sealed class HandwritingSearchService
     /// essential for Windows Ink recognition accuracy (sorting strokes by Bounds.Top scrambles ascenders
     /// like 'h'/'l' ahead of 'a'/'o').
     /// </summary>
-    internal static List<List<InkStroke>> BuildSpatialClusters(List<InkStroke> penStrokes)
+    internal static List<List<InkStroke>> BuildSpatialClusters(List<InkStroke> penStrokes, CancellationToken ct = default)
     {
         int n = penStrokes.Count;
         if (n == 0) return [];
@@ -611,10 +739,12 @@ public sealed class HandwritingSearchService
             bounds[i] = penStrokes[i].Bounds;
         }
 
-        // Disjoint-set union over 2D proximity (generous horizontal/vertical neighborhood so words
-        // on the same note/paragraph stay together while distant PDF pages or far margins separate)
+        // Disjoint-set union over 2D proximity using a 2D spatial hash grid (O(N) even on 100-page PDFs
+        // where all pages share the same X column and an X-only sweep would degrade to O(N^2)!).
         const double padX = 160.0;
         const double padY = 120.0;
+        const double invCellX = 1.0 / padX;
+        const double invCellY = 1.0 / padY;
 
         int[] parent = new int[n];
         for (int i = 0; i < n; i++) parent[i] = i;
@@ -636,25 +766,64 @@ public sealed class HandwritingSearchService
             if (ra != rb) parent[rb] = ra;
         }
 
-        // Sweep-line on Bounds.Left to keep clustering fast even with thousands of strokes
-        int[] orderByLeft = Enumerable.Range(0, n).ToArray();
-        Array.Sort(orderByLeft, (i, j) => bounds[i].Left.CompareTo(bounds[j].Left));
+        static long PackCell(int cx, int cy) => ((long)cx << 32) | (uint)cy;
 
-        for (int aPos = 0; aPos < n; aPos++)
+        var grid = new Dictionary<long, List<int>>(n);
+        for (int i = 0; i < n; i++)
         {
-            int i = orderByLeft[aPos];
-            var bi = bounds[i];
-            double maxRight = bi.Right + padX;
-
-            for (int bPos = aPos + 1; bPos < n; bPos++)
+            if ((i & 511) == 0) ct.ThrowIfCancellationRequested();
+            var b = bounds[i];
+            int cx = (int)Math.Floor(b.CenterX * invCellX);
+            int cy = (int)Math.Floor(b.CenterY * invCellY);
+            long key = PackCell(cx, cy);
+            if (!grid.TryGetValue(key, out var bucket))
             {
-                int j = orderByLeft[bPos];
-                var bj = bounds[j];
-                if (bj.Left > maxRight) break;
+                bucket = [];
+                grid[key] = bucket;
+            }
+            bucket.Add(i);
+        }
 
-                if (bi.Top - padY <= bj.Bottom && bi.Bottom + padY >= bj.Top)
+        foreach (var (cellKey, bucket) in grid)
+        {
+            ct.ThrowIfCancellationRequested();
+            int cx = (int)(cellKey >> 32);
+            int cy = (int)cellKey;
+
+            // Every stroke in the same cell is within padX x padY of all other strokes in that cell -> union in O(k)
+            int first = bucket[0];
+            for (int k = 1; k < bucket.Count; k++)
+            {
+                Union(first, bucket[k]);
+            }
+
+            // Check only the 4 forward neighbor cells to avoid duplicate work across cell pairs
+            ReadOnlySpan<(int Dx, int Dy)> neighbors = [(1, 0), (-1, 1), (0, 1), (1, 1)];
+            foreach (var (dx, dy) in neighbors)
+            {
+                if (!grid.TryGetValue(PackCell(cx + dx, cy + dy), out var other) || other.Count == 0)
                 {
-                    Union(i, j);
+                    continue;
+                }
+
+                // If both buckets are already in the same component, skip pairwise box checks
+                if (Find(first) == Find(other[0])) continue;
+
+                bool linked = false;
+                for (int a = 0; a < bucket.Count && !linked; a++)
+                {
+                    var bi = bounds[bucket[a]];
+                    for (int bIdx = 0; bIdx < other.Count; bIdx++)
+                    {
+                        var bj = bounds[other[bIdx]];
+                        if (bi.Left - padX <= bj.Right && bi.Right + padX >= bj.Left &&
+                            bi.Top - padY <= bj.Bottom && bi.Bottom + padY >= bj.Top)
+                        {
+                            Union(first, other[0]);
+                            linked = true;
+                            break;
+                        }
+                    }
                 }
             }
         }

@@ -576,6 +576,106 @@ public class NotebookRepositoryTests : IDisposable
         Assert.Equal(PagesPanePosition.Right, legacy.PagesPosition);
     }
 
+    [Fact]
+    public void MovePagesToSection_SameNotebookFastPath_PreservesDocumentsAndUpdatesSection()
+    {
+        var repo = CreateRepo();
+        var nb = repo.EnsureDefaultNotebookExists();
+        var secA = nb.Sections[0];
+        var secB = repo.CreateSection(nb.Id, "Target Section", "#2E7D32");
+        repo.CreatePage(secB.Id, "Existing Target");
+
+        var p1 = repo.CreatePage(secA.Id, "Lecture 1");
+        var p2 = repo.CreatePage(secA.Id, "Lecture 1 Notes");
+        p2.IndentLevel = 1;
+        repo.SetPageIndentLevel(p2.Id, 1);
+
+        var d1 = repo.LoadPageDocument(p1.Id);
+        d1.TextNotes.Add(new TextNote { Text = "Fast move content 1" });
+        repo.SavePageDocument(d1);
+
+        var d2 = repo.LoadPageDocument(p2.Id);
+        d2.Strokes.Add(new InkStroke { Points = [new InkPoint(1, 2), new InkPoint(30, 40)] });
+        repo.SavePageDocument(d2);
+
+        repo.MovePagesToSection([p1, p2], secB.Id);
+
+        var reloaded = repo.LoadHierarchy()[0];
+        var reloadedB = reloaded.Sections.First(s => s.Id == secB.Id);
+        Assert.Equal(3, reloadedB.Pages.Count);
+        Assert.Contains(reloadedB.Pages, p => p.Id == p1.Id && p.IndentLevel == 0);
+        Assert.Contains(reloadedB.Pages, p => p.Id == p2.Id && p.IndentLevel == 1);
+        Assert.Equal("Fast move content 1", repo.LoadPageDocument(p1.Id).TextNotes[0].Text);
+        Assert.Single(repo.LoadPageDocument(p2.Id).Strokes);
+    }
+
+    [Fact]
+    public void DuplicatePages_BatchClonesMultiplePagesWithFreshIdsAndPreservedOrder()
+    {
+        var repo = CreateRepo();
+        var nb = repo.EnsureDefaultNotebookExists();
+        var secA = nb.Sections[0];
+        var secB = repo.CreateSection(nb.Id, "Copy Target", "#394978");
+
+        var p1 = repo.CreatePage(secA.Id, "Page One");
+        var p2 = repo.CreatePage(secA.Id, "Page Two");
+
+        var doc1 = repo.LoadPageDocument(p1.Id);
+        doc1.Strokes.Add(new InkStroke { Id = "orig-stroke-1", Points = [new InkPoint(0, 0), new InkPoint(20, 20)] });
+        doc1.TodoLists.Add(new CanvasTodoList { Id = "orig-todo-1", Title = "Tasks" });
+        repo.SavePageDocument(doc1);
+
+        var doc2 = repo.LoadPageDocument(p2.Id);
+        doc2.TextNotes.Add(new TextNote { Id = "orig-note-2", Text = "Second page body" });
+        repo.SavePageDocument(doc2);
+
+        var copies = repo.DuplicatePages(
+            [(p1.Id, "Page One", 0), (p2.Id, "Page Two", 1)],
+            secB.Id);
+
+        Assert.Equal(2, copies.Count);
+        Assert.Equal("Page One", copies[0].Title);
+        Assert.Equal(0, copies[0].IndentLevel);
+        Assert.Equal("Page Two", copies[1].Title);
+        Assert.Equal(1, copies[1].IndentLevel);
+
+        var copyDoc1 = repo.LoadPageDocument(copies[0].Id);
+        Assert.Single(copyDoc1.Strokes);
+        Assert.NotEqual("orig-stroke-1", copyDoc1.Strokes[0].Id);
+        Assert.Single(copyDoc1.TodoLists);
+        Assert.NotEqual("orig-todo-1", copyDoc1.TodoLists[0].Id);
+
+        var copyDoc2 = repo.LoadPageDocument(copies[1].Id);
+        Assert.Single(copyDoc2.TextNotes);
+        Assert.Equal("Second page body", copyDoc2.TextNotes[0].Text);
+        Assert.NotEqual("orig-note-2", copyDoc2.TextNotes[0].Id);
+    }
+
+    [Fact]
+    public void AppSettings_SidePaneWidths_PersistAndClampCleanly()
+    {
+        var repo = CreateRepo();
+        var settings = new AppSettings
+        {
+            NotebooksPaneWidth = 268.0,
+            PagesPaneWidth = 310.0
+        };
+        settings.NormalizeWidgetDefaults();
+        repo.SaveAppSettings(settings);
+
+        var loaded = repo.LoadAppSettings();
+        loaded.NormalizeWidgetDefaults();
+        Assert.Equal(268.0, loaded.NotebooksPaneWidth);
+        Assert.Equal(310.0, loaded.PagesPaneWidth);
+
+        // Extreme values clamp cleanly
+        loaded.NotebooksPaneWidth = 10.0;
+        loaded.PagesPaneWidth = 9999.0;
+        loaded.NormalizeWidgetDefaults();
+        Assert.Equal(130.0, loaded.NotebooksPaneWidth);
+        Assert.Equal(520.0, loaded.PagesPaneWidth);
+    }
+
     public void Dispose()
     {
         SqliteConnection.ClearAllPools();

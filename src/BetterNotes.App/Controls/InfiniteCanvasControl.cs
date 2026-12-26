@@ -652,6 +652,7 @@ public sealed class InfiniteCanvasControl : Grid
         Children.Add(_bottomNavHost);
 
         // Mouse events (strictly filtered so stylus/touch never leak here)
+        MouseEnter += (_, _) => RestorePointerCursorIfHidden();
         MouseDown += OnCanvasMouseDown;
         MouseMove += OnCanvasMouseMove;
         MouseUp += OnCanvasMouseUp;
@@ -1193,6 +1194,14 @@ public sealed class InfiniteCanvasControl : Grid
         _skCanvas.InvalidateFullScene();
     }
 
+    public void RestorePointerCursorIfHidden()
+    {
+        if (Cursor == Cursors.None)
+        {
+            SetCanvasCursor(Cursors.Arrow);
+        }
+    }
+
     private void SetCanvasCursor(Cursor cursor)
     {
         bool changed = Cursor != cursor || _skCanvas.Cursor != cursor;
@@ -1631,11 +1640,10 @@ public sealed class InfiniteCanvasControl : Grid
         }
 
         bool ownsPointer = _activeNativePenPointerId == pointerId;
-        bool insideCanvas = IsInsideCanvas(localPos) && !IsOverOverlayControl(localPos) && !hasOpenPopup;
-
         bool hardwareErase = (penInfo.penFlags & (NativePointerInput.PEN_FLAG_ERASER | NativePointerInput.PEN_FLAG_INVERTED)) != 0;
         bool hardwareBarrelSelect = !hardwareErase && (penInfo.penFlags & NativePointerInput.PEN_FLAG_BARREL) != 0;
         bool inContact = (penInfo.pointerInfo.pointerFlags & NativePointerInput.POINTER_FLAG_INCONTACT) != 0;
+        bool insideCanvas = IsInsideCanvas(localPos) && !IsOverOverlayControl(localPos, InputDeviceKind.Pen, hardwareBarrelSelect ? CanvasTool.Select : (hardwareErase ? CanvasTool.Eraser : null)) && !hasOpenPopup;
 
         if (msg == NativePointerInput.WM_POINTERLEAVE)
         {
@@ -2189,7 +2197,7 @@ public sealed class InfiniteCanvasControl : Grid
                 return true;
             }
 
-            if (!IsInsideCanvas(localPos) || IsOverOverlayControl(localPos) || hasOpenPopup)
+            if (!IsInsideCanvas(localPos) || IsOverOverlayControl(localPos, InputDeviceKind.Touch) || hasOpenPopup)
             {
                 return false;
             }
@@ -2664,7 +2672,7 @@ public sealed class InfiniteCanvasControl : Grid
         return false;
     }
 
-    private bool IsOverOverlayControl(Point screenPos)
+    private bool IsOverOverlayControl(Point screenPos, InputDeviceKind device = InputDeviceKind.Mouse, CanvasTool? toolOverride = null)
     {
         if (_activeRichTextBox != null && _activeRichTextBox.Visibility == Visibility.Visible)
         {
@@ -2687,15 +2695,15 @@ public sealed class InfiniteCanvasControl : Grid
         if (IsPointOverChildElement(_hScrollBar, screenPos)) return true;
         if (IsPointOverChildElement(_bottomNavHost, screenPos)) return true;
         if (_rulerOverlay.IsScreenPointInsideRuler(screenPos, marginPx: -4.0)) return true;
-        if (ExternalOverlayHitTest?.Invoke(screenPos) == true) return true;
+        if (ExternalOverlayHitTest?.Invoke(screenPos, device, toolOverride) == true) return true;
         return false;
     }
 
     /// <summary>
-    /// Optional hit-test callback provided by MainWindow so sibling floating UI banners
-    /// (e.g., LinkPositionPickerBanner) receive touch/pen clicks instead of being swallowed by WM_POINTER.
+    /// Optional hit-test callback provided by MainWindow so sibling floating UI banners and
+    /// page title (in Select/Pan/Text mode) receive touch/pen clicks instead of being swallowed by WM_POINTER.
     /// </summary>
-    public Func<Point, bool>? ExternalOverlayHitTest { get; set; }
+    public Func<Point, InputDeviceKind, CanvasTool?, bool>? ExternalOverlayHitTest { get; set; }
 
     private bool IsPointOverChildElement(FrameworkElement element, Point screenPos)
     {
@@ -6032,7 +6040,7 @@ public sealed class InfiniteCanvasControl : Grid
 
         if (scrollToMatch)
         {
-            CenterOnWorldRect(match.FocusBoundsWorld);
+            CenterOnWorldRect(match.FocusBoundsWorld, notifyAutoSave: false);
         }
         else
         {
@@ -6049,7 +6057,7 @@ public sealed class InfiniteCanvasControl : Grid
         InvalidateCanvas();
     }
 
-    public void CenterOnWorldRect(WorldRect targetRect)
+    public void CenterOnWorldRect(WorldRect targetRect, bool notifyAutoSave = true)
     {
         StopCameraMotion();
         if (ActualWidth <= 40 || ActualHeight <= 40) return;
@@ -6067,7 +6075,10 @@ public sealed class InfiniteCanvasControl : Grid
         SyncCameraToDocument();
         UpdateActiveTextBoxLayout();
         UpdateFloatingDeleteButton();
-        CameraChanged?.Invoke();
+        if (notifyAutoSave)
+        {
+            CameraChanged?.Invoke();
+        }
         InvalidateCanvas();
     }
 

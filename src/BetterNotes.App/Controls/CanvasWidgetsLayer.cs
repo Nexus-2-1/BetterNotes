@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -22,6 +24,26 @@ public sealed class CanvasWidgetsLayer : Canvas
 {
     private const double MinContentScale = 0.25;
     private const double MaxContentScale = 3.2;
+    private const string WidgetClipboardFormat = "BetterNotes.CanvasWidget.v1";
+
+    private static readonly JsonSerializerOptions ClipboardJsonOptions = new()
+    {
+        WriteIndented = false,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+
+    private enum WidgetKind
+    {
+        TodoList,
+        Stopwatch,
+        StopwatchResult
+    }
+
+    private sealed record WidgetClipboardPayload(
+        string Kind,
+        CanvasTodoList? TodoList,
+        CanvasStopwatch? Stopwatch,
+        CanvasStopwatchResult? StopwatchResult);
 
     public double DefaultTodoWidth { get; set; } = 280.0;
     public double DefaultTodoHeight { get; set; } = 240.0;
@@ -39,11 +61,15 @@ public sealed class CanvasWidgetsLayer : Canvas
     private readonly Dictionary<string, Border> _resultCards = new();
     private readonly DispatcherTimer _tickTimer;
 
+    private (WidgetKind Kind, string Id)? _selectedWidget;
+    public bool HasSelectedWidget => _selectedWidget != null;
+
     private sealed class StopwatchCardState
     {
         public required CanvasStopwatch Model { get; init; }
         public required Border Card { get; init; }
         public required TextBlock TimeText { get; init; }
+        public required TextBox TimeEditBox { get; init; }
         public required Button StartPauseButton { get; init; }
         public required Button RoundButton { get; init; }
         public required Button ResetButton { get; init; }
@@ -83,11 +109,470 @@ public sealed class CanvasWidgetsLayer : Canvas
     {
         FlushRunningStopwatchesToModels();
         _tickTimer.Stop();
+        _selectedWidget = null;
 
         _document = doc;
         _camera = camera;
         RebuildAllWidgets();
         SyncLayout();
+    }
+
+    // ==================== WIDGET SELECTION, COPY, PASTE, DUPLICATE & DELETE ====================
+
+    public void ClearSelection()
+    {
+        if (_selectedWidget == null) return;
+        _selectedWidget = null;
+        RefreshAllSelectionVisuals();
+    }
+
+    private void SelectWidget(WidgetKind kind, string id)
+    {
+        if (_selectedWidget is { } cur && cur.Kind == kind && cur.Id == id) return;
+        _selectedWidget = (kind, id);
+        RefreshAllSelectionVisuals();
+        SyncLayout();
+    }
+
+    private void RefreshAllSelectionVisuals()
+    {
+        if (_document == null) return;
+
+        foreach (var m in _document.TodoLists)
+        {
+            if (_todoCards.TryGetValue(m.Id, out var card))
+            {
+                bool sel = _selectedWidget is { Kind: WidgetKind.TodoList } s && s.Id == m.Id;
+                ApplyCardSelectionBorder(card, sel, m.IsPinned);
+            }
+        }
+        foreach (var m in _document.Stopwatches)
+        {
+            if (_stopwatchCards.TryGetValue(m.Id, out var st))
+            {
+                bool sel = _selectedWidget is { Kind: WidgetKind.Stopwatch } s && s.Id == m.Id;
+                ApplyCardSelectionBorder(st.Card, sel, m.IsPinned);
+            }
+        }
+        foreach (var m in _document.StopwatchResults)
+        {
+            if (_resultCards.TryGetValue(m.Id, out var card))
+            {
+                bool sel = _selectedWidget is { Kind: WidgetKind.StopwatchResult } s && s.Id == m.Id;
+                ApplyCardSelectionBorder(card, sel, m.IsPinned);
+            }
+        }
+    }
+
+    private static void ApplyCardSelectionBorder(Border card, bool isSelected, bool isPinned)
+    {
+        if (isSelected)
+        {
+            card.BorderThickness = new Thickness(2.2);
+            card.SetResourceReference(Border.BorderBrushProperty, "OneNotePurple");
+        }
+        else
+        {
+            card.BorderThickness = new Thickness(1.25);
+            card.SetResourceReference(Border.BorderBrushProperty, isPinned ? "OneNotePurpleBorder" : "BorderDark");
+        }
+    }
+
+    private void WireCardSelection(Border card, WidgetKind kind, string id)
+    {
+        card.Focusable = true;
+        card.FocusVisualStyle = null;
+        card.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            SelectWidget(kind, id);
+            // Focus the card itself (NOT Keyboard.ClearFocus(), which kills Window PreviewKeyDown routing!)
+            // so Ctrl+C / Ctrl+X / Ctrl+D / Delete immediately target this selected widget window.
+            if (!IsTextBoxAncestor(e.OriginalSource as DependencyObject, card))
+            {
+                card.Focus();
+                Keyboard.Focus(card);
+            }
+        };
+    }
+
+    private void FocusSelectedCard()
+    {
+        if (_selectedWidget is not { } sel) return;
+        Border? card = sel.Kind switch
+        {
+            WidgetKind.TodoList => _todoCards.GetValueOrDefault(sel.Id),
+            WidgetKind.Stopwatch => _stopwatchCards.GetValueOrDefault(sel.Id)?.Card,
+            WidgetKind.StopwatchResult => _resultCards.GetValueOrDefault(sel.Id),
+            _ => null
+        };
+        if (card != null)
+        {
+            card.Focus();
+            Keyboard.Focus(card);
+        }
+    }
+
+    private static bool IsTextBoxAncestor(DependencyObject? source, UIElement stopAt)
+    {
+        var cur = source;
+        while (cur != null && cur != stopAt)
+        {
+            if (cur is TextBox) return true;
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+        return false;
+    }
+
+    public bool CopySelectedWidgetToClipboard()
+    {
+        if (_document == null || _selectedWidget is not { } sel) return false;
+        FlushRunningStopwatchesToModels();
+
+        WidgetClipboardPayload? payload = null;
+        string plainText = string.Empty;
+
+        switch (sel.Kind)
+        {
+            case WidgetKind.TodoList:
+            {
+                var model = _document.TodoLists.FirstOrDefault(t => t.Id == sel.Id);
+                if (model == null) return false;
+                payload = new WidgetClipboardPayload(nameof(WidgetKind.TodoList), model, null, null);
+                var sb = new StringBuilder();
+                sb.AppendLine(string.IsNullOrWhiteSpace(model.Title) ? "To-Do List" : model.Title);
+                foreach (var item in model.Items)
+                {
+                    sb.AppendLine($"[{(item.IsChecked ? "x" : " ")}] {item.Text}");
+                }
+                plainText = sb.ToString().TrimEnd();
+                break;
+            }
+            case WidgetKind.Stopwatch:
+            {
+                var model = _document.Stopwatches.FirstOrDefault(s => s.Id == sel.Id);
+                if (model == null) return false;
+                payload = new WidgetClipboardPayload(nameof(WidgetKind.Stopwatch), null, model, null);
+                var sb = new StringBuilder();
+                sb.AppendLine($"{(string.IsNullOrWhiteSpace(model.Title) ? "Stopwatch" : model.Title)}: {FormatElapsed(model.ElapsedMs)}");
+                foreach (var r in model.Rounds)
+                {
+                    sb.AppendLine($"- {r.Name}: +{FormatElapsed(r.LapMs)} ({FormatElapsed(r.TotalMs)})");
+                }
+                plainText = sb.ToString().TrimEnd();
+                break;
+            }
+            case WidgetKind.StopwatchResult:
+            {
+                var model = _document.StopwatchResults.FirstOrDefault(r => r.Id == sel.Id);
+                if (model == null) return false;
+                payload = new WidgetClipboardPayload(nameof(WidgetKind.StopwatchResult), null, null, model);
+                var sb = new StringBuilder();
+                sb.AppendLine($"{(string.IsNullOrWhiteSpace(model.Title) ? "Stopwatch Result" : model.Title)}: {FormatElapsed(model.TotalElapsedMs)}");
+                foreach (var r in model.Rounds)
+                {
+                    sb.AppendLine($"- {r.Name}: +{FormatElapsed(r.LapMs)} ({FormatElapsed(r.TotalMs)})");
+                }
+                plainText = sb.ToString().TrimEnd();
+                break;
+            }
+        }
+
+        if (payload == null) return false;
+
+        try
+        {
+            string json = JsonSerializer.Serialize(payload, ClipboardJsonOptions);
+            var data = new DataObject();
+            data.SetData(WidgetClipboardFormat, json);
+            if (!string.IsNullOrEmpty(plainText))
+            {
+                data.SetText(plainText);
+            }
+            Clipboard.SetDataObject(data, true);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool CutSelectedWidgetToClipboard()
+    {
+        if (!CopySelectedWidgetToClipboard()) return false;
+        return DeleteSelectedWidget();
+    }
+
+    public bool DeleteSelectedWidget()
+    {
+        if (_document == null || _selectedWidget is not { } sel) return false;
+
+        switch (sel.Kind)
+        {
+            case WidgetKind.TodoList:
+            {
+                var model = _document.TodoLists.FirstOrDefault(t => t.Id == sel.Id);
+                if (model == null) return false;
+                _document.TodoLists.Remove(model);
+                if (_todoCards.Remove(model.Id, out var card)) Children.Remove(card);
+                break;
+            }
+            case WidgetKind.Stopwatch:
+            {
+                var model = _document.Stopwatches.FirstOrDefault(s => s.Id == sel.Id);
+                if (model == null) return false;
+                if (_stopwatchCards.Remove(model.Id, out var st))
+                {
+                    st.IsRunning = false;
+                    Children.Remove(st.Card);
+                }
+                _document.Stopwatches.Remove(model);
+                UpdateTickTimerRunningState();
+                break;
+            }
+            case WidgetKind.StopwatchResult:
+            {
+                var model = _document.StopwatchResults.FirstOrDefault(r => r.Id == sel.Id);
+                if (model == null) return false;
+                _document.StopwatchResults.Remove(model);
+                if (_resultCards.Remove(model.Id, out var card)) Children.Remove(card);
+                break;
+            }
+            default:
+                return false;
+        }
+
+        _selectedWidget = null;
+        DocumentModified?.Invoke();
+        return true;
+    }
+
+    public bool DuplicateSelectedWidget()
+    {
+        if (_document == null || _selectedWidget is not { } sel) return false;
+        FlushRunningStopwatchesToModels();
+
+        const double offset = 28.0;
+        switch (sel.Kind)
+        {
+            case WidgetKind.TodoList:
+            {
+                var src = _document.TodoLists.FirstOrDefault(t => t.Id == sel.Id);
+                if (src == null) return false;
+                var clone = CloneTodoList(src, src.X + offset, src.Y + offset, keepPinned: src.IsPinned,
+                    pinnedX: src.PinnedScreenX + offset, pinnedY: src.PinnedScreenY + offset);
+                _document.TodoLists.Add(clone);
+                CreateTodoCard(clone);
+                SelectWidget(WidgetKind.TodoList, clone.Id);
+                FocusSelectedCard();
+                SyncLayout();
+                DocumentModified?.Invoke();
+                return true;
+            }
+            case WidgetKind.Stopwatch:
+            {
+                var src = _document.Stopwatches.FirstOrDefault(s => s.Id == sel.Id);
+                if (src == null) return false;
+                var clone = CloneStopwatch(src, src.X + offset, src.Y + offset, keepPinned: src.IsPinned,
+                    pinnedX: src.PinnedScreenX + offset, pinnedY: src.PinnedScreenY + offset);
+                _document.Stopwatches.Add(clone);
+                CreateStopwatchCard(clone);
+                SelectWidget(WidgetKind.Stopwatch, clone.Id);
+                FocusSelectedCard();
+                SyncLayout();
+                DocumentModified?.Invoke();
+                return true;
+            }
+            case WidgetKind.StopwatchResult:
+            {
+                var src = _document.StopwatchResults.FirstOrDefault(r => r.Id == sel.Id);
+                if (src == null) return false;
+                var clone = CloneStopwatchResult(src, src.X + offset, src.Y + offset, keepPinned: src.IsPinned,
+                    pinnedX: src.PinnedScreenX + offset, pinnedY: src.PinnedScreenY + offset);
+                _document.StopwatchResults.Add(clone);
+                CreateStopwatchResultCard(clone);
+                SelectWidget(WidgetKind.StopwatchResult, clone.Id);
+                FocusSelectedCard();
+                SyncLayout();
+                DocumentModified?.Invoke();
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    public bool CanPasteWidgetFromClipboard()
+    {
+        try
+        {
+            return Clipboard.ContainsData(WidgetClipboardFormat);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public bool PasteWidgetFromClipboard(Point? targetWorldPoint = null)
+    {
+        if (_document == null || _camera == null) return false;
+
+        string? json;
+        try
+        {
+            if (!Clipboard.ContainsData(WidgetClipboardFormat)) return false;
+            json = Clipboard.GetData(WidgetClipboardFormat) as string;
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(json)) return false;
+
+        WidgetClipboardPayload? payload;
+        try
+        {
+            payload = JsonSerializer.Deserialize<WidgetClipboardPayload>(json, ClipboardJsonOptions);
+        }
+        catch
+        {
+            return false;
+        }
+        if (payload == null) return false;
+
+        double targetX, targetY;
+        if (targetWorldPoint is Point wp)
+        {
+            targetX = Math.Max(10.0, wp.X);
+            targetY = Math.Max(10.0, wp.Y);
+        }
+        else
+        {
+            double sx = ActualWidth > 120 ? ActualWidth * 0.5 : 420.0;
+            double sy = ActualHeight > 120 ? ActualHeight * 0.5 : 280.0;
+            var (wx, wy) = _camera.ScreenToWorld(sx, sy);
+            targetX = Math.Max(20.0, wx - 120.0);
+            targetY = Math.Max(20.0, wy - 80.0);
+        }
+
+        if (payload.Kind == nameof(WidgetKind.TodoList) && payload.TodoList != null)
+        {
+            var clone = CloneTodoList(payload.TodoList, targetX, targetY, keepPinned: false, 0, 0);
+            _document.TodoLists.Add(clone);
+            CreateTodoCard(clone);
+            SelectWidget(WidgetKind.TodoList, clone.Id);
+            FocusSelectedCard();
+            SyncLayout();
+            DocumentModified?.Invoke();
+            return true;
+        }
+
+        if (payload.Kind == nameof(WidgetKind.Stopwatch) && payload.Stopwatch != null)
+        {
+            var clone = CloneStopwatch(payload.Stopwatch, targetX, targetY, keepPinned: false, 0, 0);
+            _document.Stopwatches.Add(clone);
+            CreateStopwatchCard(clone);
+            SelectWidget(WidgetKind.Stopwatch, clone.Id);
+            FocusSelectedCard();
+            SyncLayout();
+            DocumentModified?.Invoke();
+            return true;
+        }
+
+        if (payload.Kind == nameof(WidgetKind.StopwatchResult) && payload.StopwatchResult != null)
+        {
+            var clone = CloneStopwatchResult(payload.StopwatchResult, targetX, targetY, keepPinned: false, 0, 0);
+            _document.StopwatchResults.Add(clone);
+            CreateStopwatchResultCard(clone);
+            SelectWidget(WidgetKind.StopwatchResult, clone.Id);
+            FocusSelectedCard();
+            SyncLayout();
+            DocumentModified?.Invoke();
+            return true;
+        }
+
+        return false;
+    }
+
+    private static CanvasTodoList CloneTodoList(CanvasTodoList src, double x, double y, bool keepPinned, double pinnedX, double pinnedY)
+    {
+        return new CanvasTodoList
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            Title = src.Title,
+            X = Math.Max(0.0, x),
+            Y = Math.Max(0.0, y),
+            Width = src.Width,
+            Height = src.Height,
+            IsPinned = keepPinned,
+            PinnedScreenX = Math.Max(4.0, pinnedX),
+            PinnedScreenY = Math.Max(4.0, pinnedY),
+            PinnedScale = src.PinnedScale,
+            ContentScale = src.ContentScale,
+            Items = src.Items.Select(i => new TodoListItem
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Text = i.Text,
+                IsChecked = i.IsChecked
+            }).ToList()
+        };
+    }
+
+    private static CanvasStopwatch CloneStopwatch(CanvasStopwatch src, double x, double y, bool keepPinned, double pinnedX, double pinnedY)
+    {
+        return new CanvasStopwatch
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            Title = src.Title,
+            X = Math.Max(0.0, x),
+            Y = Math.Max(0.0, y),
+            Width = src.Width,
+            Height = src.Height,
+            IsPinned = keepPinned,
+            PinnedScreenX = Math.Max(4.0, pinnedX),
+            PinnedScreenY = Math.Max(4.0, pinnedY),
+            PinnedScale = src.PinnedScale,
+            ContentScale = src.ContentScale,
+            ElapsedMs = src.ElapsedMs,
+            IsRunning = false,
+            RunStartUtcTicks = 0,
+            Rounds = src.Rounds.Select(r => new StopwatchRound
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Name = r.Name,
+                LapMs = r.LapMs,
+                TotalMs = r.TotalMs
+            }).ToList()
+        };
+    }
+
+    private static CanvasStopwatchResult CloneStopwatchResult(CanvasStopwatchResult src, double x, double y, bool keepPinned, double pinnedX, double pinnedY)
+    {
+        return new CanvasStopwatchResult
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            Title = src.Title,
+            X = Math.Max(0.0, x),
+            Y = Math.Max(0.0, y),
+            Width = src.Width,
+            Height = src.Height,
+            IsPinned = keepPinned,
+            PinnedScreenX = Math.Max(4.0, pinnedX),
+            PinnedScreenY = Math.Max(4.0, pinnedY),
+            PinnedScale = src.PinnedScale,
+            ContentScale = src.ContentScale,
+            TotalElapsedMs = src.TotalElapsedMs,
+            RecordedAtUtc = src.RecordedAtUtc,
+            Rounds = src.Rounds.Select(r => new StopwatchRound
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Name = r.Name,
+                LapMs = r.LapMs,
+                TotalMs = r.TotalMs
+            }).ToList()
+        };
     }
 
     public void FlushRunningStopwatchesToModels()
@@ -178,6 +663,39 @@ public sealed class CanvasWidgetsLayer : Canvas
 
     private static double SafeScale(double v) => v <= 0.05 || double.IsNaN(v) || double.IsInfinity(v) ? 1.0 : v;
     private static double SafePositive(double v, double fallback) => v <= 0.0 || double.IsNaN(v) || double.IsInfinity(v) ? fallback : v;
+
+    public void OffsetPinnedWidgetsBy(double dx, double dy)
+    {
+        if (_document == null || (Math.Abs(dx) < 0.5 && Math.Abs(dy) < 0.5)) return;
+
+        bool anyPinned = false;
+        foreach (var model in _document.TodoLists)
+        {
+            if (!model.IsPinned) continue;
+            model.PinnedScreenX = Math.Max(4.0, model.PinnedScreenX + dx);
+            model.PinnedScreenY = Math.Max(4.0, model.PinnedScreenY + dy);
+            anyPinned = true;
+        }
+        foreach (var model in _document.Stopwatches)
+        {
+            if (!model.IsPinned) continue;
+            model.PinnedScreenX = Math.Max(4.0, model.PinnedScreenX + dx);
+            model.PinnedScreenY = Math.Max(4.0, model.PinnedScreenY + dy);
+            anyPinned = true;
+        }
+        foreach (var model in _document.StopwatchResults)
+        {
+            if (!model.IsPinned) continue;
+            model.PinnedScreenX = Math.Max(4.0, model.PinnedScreenX + dx);
+            model.PinnedScreenY = Math.Max(4.0, model.PinnedScreenY + dy);
+            anyPinned = true;
+        }
+
+        if (anyPinned)
+        {
+            SyncLayout();
+        }
+    }
 
     public void SyncLayout()
     {
@@ -362,6 +880,7 @@ public sealed class CanvasWidgetsLayer : Canvas
         };
         card.SetResourceReference(Border.BackgroundProperty, "BgCardDark");
         card.SetResourceReference(Border.BorderBrushProperty, model.IsPinned ? "OneNotePurpleBorder" : "BorderDark");
+        WireCardSelection(card, WidgetKind.TodoList, model.Id);
 
         // Ctrl + MouseWheel over the To-Do card scales content size smoothly!
         card.PreviewMouseWheel += (_, e) =>
@@ -396,6 +915,7 @@ public sealed class CanvasWidgetsLayer : Canvas
         btnDelete.Click += (_, _) =>
         {
             if (_document == null) return;
+            if (_selectedWidget is { Kind: WidgetKind.TodoList } s && s.Id == model.Id) _selectedWidget = null;
             _document.TodoLists.Remove(model);
             _todoCards.Remove(model.Id);
             Children.Remove(card);
@@ -454,7 +974,10 @@ public sealed class CanvasWidgetsLayer : Canvas
             BorderThickness = new Thickness(0),
             FontSize = 13,
             FontWeight = FontWeights.SemiBold,
-            VerticalContentAlignment = VerticalAlignment.Center
+            VerticalContentAlignment = VerticalAlignment.Center,
+            IsReadOnly = true,
+            IsHitTestVisible = false,
+            ToolTip = "Double-click header to rename"
         };
         txtTitle.SetResourceReference(TextBox.ForegroundProperty, "TextPrimaryDark");
         txtTitle.SetResourceReference(TextBox.CaretBrushProperty, "TextPrimaryDark");
@@ -462,6 +985,33 @@ public sealed class CanvasWidgetsLayer : Canvas
         {
             model.Title = txtTitle.Text;
             DocumentModified?.Invoke();
+        };
+        txtTitle.KeyDown += (_, ke) =>
+        {
+            if (ke.Key is Key.Enter or Key.Escape)
+            {
+                txtTitle.IsReadOnly = true;
+                txtTitle.IsHitTestVisible = false;
+                card.Focus();
+                Keyboard.Focus(card);
+                ke.Handled = true;
+            }
+        };
+        txtTitle.LostKeyboardFocus += (_, _) =>
+        {
+            txtTitle.IsReadOnly = true;
+            txtTitle.IsHitTestVisible = false;
+        };
+        header.MouseLeftButtonDown += (_, me) =>
+        {
+            if (me.ClickCount == 2 && !IsInteractiveChild(me.OriginalSource as DependencyObject, header))
+            {
+                txtTitle.IsHitTestVisible = true;
+                txtTitle.IsReadOnly = false;
+                txtTitle.Focus();
+                txtTitle.SelectAll();
+                me.Handled = true;
+            }
         };
 
         void UpdatePinVisual()
@@ -883,7 +1433,7 @@ public sealed class CanvasWidgetsLayer : Canvas
         headerDock.Children.Add(titleStack);
         header.Child = headerDock;
 
-        // Scalable timer readout
+        // Scalable timer readout (click to edit time when paused!)
         long initialElapsed = model.ElapsedMs;
         if (model.IsRunning && model.RunStartUtcTicks > 0)
         {
@@ -906,9 +1456,35 @@ public sealed class CanvasWidgetsLayer : Canvas
         {
             Stretch = Stretch.Uniform,
             Margin = new Thickness(14, 5, 14, 2),
-            Child = timeText
+            Child = timeText,
+            Cursor = model.IsRunning ? Cursors.Arrow : Cursors.IBeam,
+            ToolTip = model.IsRunning ? null : "Click to edit time (e.g. 05:30, 1:02:15, or 90s)"
         };
-        Grid.SetRow(timeViewbox, 1);
+
+        var timeEditBox = new TextBox
+        {
+            Text = FormatElapsed(initialElapsed),
+            FontFamily = new FontFamily("Cascadia Mono, Consolas, Courier New"),
+            FontWeight = FontWeights.Bold,
+            FontSize = 22,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(14, 4, 14, 4),
+            Padding = new Thickness(6, 2, 6, 2),
+            BorderThickness = new Thickness(1.2),
+            Visibility = Visibility.Collapsed
+        };
+        timeEditBox.SetResourceReference(TextBox.BackgroundProperty, "BgInputDark");
+        timeEditBox.SetResourceReference(TextBox.ForegroundProperty, "TextPrimaryDark");
+        timeEditBox.SetResourceReference(TextBox.CaretBrushProperty, "TextPrimaryDark");
+        timeEditBox.SetResourceReference(TextBox.BorderBrushProperty, "OneNotePurple");
+
+        var timerHost = new Grid();
+        timerHost.Children.Add(timeViewbox);
+        timerHost.Children.Add(timeEditBox);
+        Grid.SetRow(timerHost, 1);
 
         // Scrollable rounds/sections list (editable round names!)
         var roundsPanel = new StackPanel { Margin = new Thickness(10, 3, 10, 3) };
@@ -1042,6 +1618,7 @@ public sealed class CanvasWidgetsLayer : Canvas
             Model = model,
             Card = card,
             TimeText = timeText,
+            TimeEditBox = timeEditBox,
             StartPauseButton = btnStartPause,
             RoundButton = btnRound,
             ResetButton = btnReset,
@@ -1110,10 +1687,59 @@ public sealed class CanvasWidgetsLayer : Canvas
             DocumentModified?.Invoke();
         };
 
+        void UpdateTimerEditableVisual()
+        {
+            timeViewbox.Cursor = state.IsRunning ? Cursors.Arrow : Cursors.IBeam;
+            timeViewbox.ToolTip = state.IsRunning ? null : "Click to edit time (e.g. 05:30, 1:02:15, or 90s)";
+        }
+
+        void CommitTimeEdit(bool applyValue)
+        {
+            if (timeEditBox.Visibility != Visibility.Visible) return;
+            if (applyValue && StopwatchTimeParser.TryParse(timeEditBox.Text, out long parsedMs))
+            {
+                model.ElapsedMs = parsedMs;
+                state.BaseElapsedMs = parsedMs;
+                timeText.Text = FormatElapsed(parsedMs);
+                DocumentModified?.Invoke();
+            }
+            timeEditBox.Visibility = Visibility.Collapsed;
+            timeViewbox.Visibility = Visibility.Visible;
+        }
+
+        timeViewbox.MouseLeftButtonDown += (_, e) =>
+        {
+            if (state.IsRunning) return;
+            SelectWidget(WidgetKind.Stopwatch, model.Id);
+            timeEditBox.Text = FormatElapsed(model.ElapsedMs);
+            timeViewbox.Visibility = Visibility.Collapsed;
+            timeEditBox.Visibility = Visibility.Visible;
+            timeEditBox.Focus();
+            timeEditBox.SelectAll();
+            e.Handled = true;
+        };
+
+        timeEditBox.KeyDown += (_, ke) =>
+        {
+            if (ke.Key == Key.Enter)
+            {
+                CommitTimeEdit(applyValue: true);
+                ke.Handled = true;
+            }
+            else if (ke.Key == Key.Escape)
+            {
+                CommitTimeEdit(applyValue: false);
+                ke.Handled = true;
+            }
+        };
+
+        timeEditBox.LostKeyboardFocus += (_, _) => CommitTimeEdit(applyValue: true);
+
         btnStartPause.Click += (_, _) =>
         {
             if (!state.IsRunning)
             {
+                CommitTimeEdit(applyValue: true);
                 state.BaseElapsedMs = model.ElapsedMs;
                 state.RunStartTimestamp = Stopwatch.GetTimestamp();
                 state.IsRunning = true;
@@ -1123,6 +1749,7 @@ public sealed class CanvasWidgetsLayer : Canvas
                 btnStartPause.Background = new SolidColorBrush(Color.FromRgb(245, 158, 11));
                 btnRound.Visibility = Visibility.Visible;
                 statusDot.Fill = new SolidColorBrush(Color.FromRgb(16, 185, 129));
+                UpdateTimerEditableVisual();
                 UpdateStopwatchControlsScale(state, card.Width, card.Height);
                 if (!_tickTimer.IsEnabled) _tickTimer.Start();
                 DocumentModified?.Invoke();
@@ -1139,6 +1766,7 @@ public sealed class CanvasWidgetsLayer : Canvas
                 btnRound.Visibility = Visibility.Collapsed;
                 statusDot.Fill = new SolidColorBrush(Color.FromRgb(245, 158, 11));
                 timeText.Text = FormatElapsed(model.ElapsedMs);
+                UpdateTimerEditableVisual();
                 UpdateStopwatchControlsScale(state, card.Width, card.Height);
                 UpdateTickTimerRunningState();
                 DocumentModified?.Invoke();
@@ -1175,6 +1803,7 @@ public sealed class CanvasWidgetsLayer : Canvas
 
         btnReset.Click += (_, _) =>
         {
+            CommitTimeEdit(applyValue: false);
             state.IsRunning = false;
             state.BaseElapsedMs = 0;
             model.ElapsedMs = 0;
@@ -1186,6 +1815,7 @@ public sealed class CanvasWidgetsLayer : Canvas
             btnRound.Visibility = Visibility.Collapsed;
             statusDot.Fill = new SolidColorBrush(Color.FromRgb(148, 163, 184));
             timeText.Text = FormatElapsed(0);
+            UpdateTimerEditableVisual();
             RebuildRoundsUi();
             UpdateStopwatchControlsScale(state, card.Width, card.Height);
             UpdateTickTimerRunningState();
@@ -1237,6 +1867,7 @@ public sealed class CanvasWidgetsLayer : Canvas
         btnDelete.Click += (_, _) =>
         {
             if (_document == null) return;
+            if (_selectedWidget is { Kind: WidgetKind.Stopwatch } s && s.Id == model.Id) _selectedWidget = null;
             state.IsRunning = false;
             _document.Stopwatches.Remove(model);
             _stopwatchCards.Remove(model.Id);
@@ -1264,12 +1895,13 @@ public sealed class CanvasWidgetsLayer : Canvas
             onResizeCompleted: (w, h) => RecordStopwatchDefaultSize(model, w, h));
 
         rootGrid.Children.Add(header);
-        rootGrid.Children.Add(timeViewbox);
+        rootGrid.Children.Add(timerHost);
         rootGrid.Children.Add(roundsBorder);
         rootGrid.Children.Add(controls);
         rootGrid.Children.Add(resizeGrip);
 
         card.Child = rootGrid;
+        WireCardSelection(card, WidgetKind.Stopwatch, model.Id);
         _stopwatchCards[model.Id] = state;
         Children.Add(card);
     }
@@ -1344,6 +1976,7 @@ public sealed class CanvasWidgetsLayer : Canvas
         btnDelete.Click += (_, _) =>
         {
             if (_document == null) return;
+            if (_selectedWidget is { Kind: WidgetKind.StopwatchResult } s && s.Id == model.Id) _selectedWidget = null;
             _document.StopwatchResults.Remove(model);
             _resultCards.Remove(model.Id);
             Children.Remove(card);
@@ -1367,7 +2000,10 @@ public sealed class CanvasWidgetsLayer : Canvas
             BorderThickness = new Thickness(0),
             FontSize = 12.5,
             FontWeight = FontWeights.SemiBold,
-            VerticalContentAlignment = VerticalAlignment.Center
+            VerticalContentAlignment = VerticalAlignment.Center,
+            IsReadOnly = true,
+            IsHitTestVisible = false,
+            ToolTip = "Double-click header to rename"
         };
         txtTitle.SetResourceReference(TextBox.ForegroundProperty, "TextPrimaryDark");
         txtTitle.SetResourceReference(TextBox.CaretBrushProperty, "TextPrimaryDark");
@@ -1375,6 +2011,33 @@ public sealed class CanvasWidgetsLayer : Canvas
         {
             model.Title = txtTitle.Text;
             DocumentModified?.Invoke();
+        };
+        txtTitle.KeyDown += (_, ke) =>
+        {
+            if (ke.Key is Key.Enter or Key.Escape)
+            {
+                txtTitle.IsReadOnly = true;
+                txtTitle.IsHitTestVisible = false;
+                card.Focus();
+                Keyboard.Focus(card);
+                ke.Handled = true;
+            }
+        };
+        txtTitle.LostKeyboardFocus += (_, _) =>
+        {
+            txtTitle.IsReadOnly = true;
+            txtTitle.IsHitTestVisible = false;
+        };
+        header.MouseLeftButtonDown += (_, me) =>
+        {
+            if (me.ClickCount == 2 && !IsInteractiveChild(me.OriginalSource as DependencyObject, header))
+            {
+                txtTitle.IsHitTestVisible = true;
+                txtTitle.IsReadOnly = false;
+                txtTitle.Focus();
+                txtTitle.SelectAll();
+                me.Handled = true;
+            }
         };
 
         headerDock.Children.Add(btnDelete);
@@ -1510,6 +2173,7 @@ public sealed class CanvasWidgetsLayer : Canvas
         rootGrid.Children.Add(resizeGrip);
 
         card.Child = rootGrid;
+        WireCardSelection(card, WidgetKind.StopwatchResult, model.Id);
         _resultCards[model.Id] = card;
         Children.Add(card);
     }
@@ -1608,15 +2272,7 @@ public sealed class CanvasWidgetsLayer : Canvas
         }
     }
 
-    private static string FormatElapsed(long totalMs)
-    {
-        if (totalMs < 0) totalMs = 0;
-        var ts = TimeSpan.FromMilliseconds(totalMs);
-        int tenths = (int)((totalMs % 1000) / 100);
-        return ts.TotalHours >= 1.0
-            ? $"{(int)ts.TotalHours}:{ts.Minutes:D2}:{ts.Seconds:D2}.{tenths}"
-            : $"{ts.Minutes:D2}:{ts.Seconds:D2}.{tenths}";
-    }
+    private static string FormatElapsed(long totalMs) => StopwatchTimeParser.FormatElapsed(totalMs);
 
     // ==================== SHARED DRAG & RESIZE HELPERS ====================
 

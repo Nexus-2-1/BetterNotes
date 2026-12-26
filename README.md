@@ -10,10 +10,10 @@
 
 Grab the latest version from **[Releases](https://github.com/Nexus-2-1/BetterNotes/releases/latest)**:
 
-| Version | Best for | File |
+| Version | Best for | Download |
 |---|---|---|
-| **Windows Installer** *(Recommended)* | Everyday use — adds Start Menu shortcut, `.notes` file association, and automatic in-place updates | `BetterNotes-v1.0.0-Setup.exe` |
-| **Portable** | USB drives or trying without installing — just double-click and run | `BetterNotes-v1.0.0-Portable.exe` |
+| **Windows Installer** *(Recommended)* | Everyday use — adds Start Menu shortcut, `.notes` file association, and automatic in-place updates | [BetterNotes-v1.1.0-Setup.exe](https://github.com/Nexus-2-1/BetterNotes/releases/latest) |
+| **Portable** | USB drives or trying without installing — just double-click and run | [BetterNotes-v1.1.0-Portable.exe](https://github.com/Nexus-2-1/BetterNotes/releases/latest) |
 
 > **Automatic Updates:** BetterNotes checks GitHub for new releases and asks before downloading, upgrading your installed copy seamlessly in place.
 
@@ -58,6 +58,16 @@ dotnet publish src\BetterNotes.App\BetterNotes.App.csproj -c Release -r win-x64 
 To compile the Windows installer, build `installer\BetterNotes.iss` with [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
 </details>
+
+---
+
+## What's New in v1.1.0
+
+- **Much Faster, Smoother Search** — Rebuilt search from the ground up across pages, sections, and entire notebooks. Searching PDFs, typed notes, and handwriting now runs smoothly in the background without freezing the app.
+- **Faster Startup & Smarter Cloud Sync** — BetterNotes now opens directly into your last-used notebook and page with a live loading screen, and supports split-section notebooks so cloud sync only uploads the section you edited.
+- **Better Touch & Pen Controls** — Long-press any page to open its menu or drag to reorder and indent it cleanly with touch, pen, or mouse.
+- **Upgraded Widgets** — Copy, cut, duplicate, delete, and paste To-Do Lists, Stopwatches, and Stopwatch Results anywhere on your pages, and click a paused stopwatch to edit its time directly.
+- **Improved OneNote Import & Stability** — Fixed page hierarchy and section imports when bringing in OneNote or `.notes` files, plus numerous reliability and crash fixes.
 
 ---
 

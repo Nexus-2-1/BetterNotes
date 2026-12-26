@@ -126,7 +126,7 @@ public sealed class OneNoteExportService
                             try
                             {
                                 SKBitmap? bmp;
-                                lock (PdfiumGate.SyncRoot)
+                                using (PdfiumGate.AcquireHighPriority())
                                 {
                                     pdfStream.Position = 0;
                                     bmp = Conversion.ToImage(pdfStream, page: new Index(pIdx), leaveOpen: true, password: null, options: renderOpts);

@@ -179,8 +179,8 @@ public static class OneNoteFileImporter
 
             var secEl = root.Name.LocalName == "Section" ? root : root.Descendants(ns + "Section").FirstOrDefault();
             string secName = secEl?.Attribute("name")?.Value ?? Path.GetFileNameWithoutExtension(oneFilePath);
-            string secColor = secEl?.Attribute("color")?.Value ?? "#6B3FA0";
-            if (!secColor.StartsWith('#') || secColor.Length != 7) secColor = "#6B3FA0";
+            string rawColor = secEl?.Attribute("color")?.Value ?? "#6B3FA0";
+            string secColor = OneNoteImportWriter.NormalizeImportedSectionColor(rawColor);
 
             var section = new OneNoteImportedSection
             {
