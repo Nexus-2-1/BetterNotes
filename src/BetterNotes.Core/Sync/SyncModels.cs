@@ -14,6 +14,8 @@ public sealed class SyncDeletedEntity
 {
     public string Id { get; set; } = string.Empty;
     public long DeletedAtUtcTicks { get; set; }
+    public long RevisionCounter { get; set; }
+    public string DeviceId { get; set; } = string.Empty;
 }
 
 public sealed class SyncNotebookMetaOp
@@ -21,6 +23,8 @@ public sealed class SyncNotebookMetaOp
     public string Name { get; set; } = string.Empty;
     public string ColorHex { get; set; } = "#3B82F6";
     public long UpdatedAtUtcTicks { get; set; }
+    public long RevisionCounter { get; set; }
+    public string DeviceId { get; set; } = string.Empty;
 }
 
 public sealed class SyncSectionOp
@@ -32,6 +36,8 @@ public sealed class SyncSectionOp
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public int SortOrder { get; set; }
     public long UpdatedAtUtcTicks { get; set; }
+    public long RevisionCounter { get; set; }
+    public string DeviceId { get; set; } = string.Empty;
 }
 
 public sealed class SyncPageMetaOp
@@ -44,6 +50,8 @@ public sealed class SyncPageMetaOp
     public int SortOrder { get; set; }
     public int IndentLevel { get; set; }
     public long UpdatedAtUtcTicks { get; set; }
+    public long RevisionCounter { get; set; }
+    public string DeviceId { get; set; } = string.Empty;
 }
 
 /// <summary>
@@ -55,6 +63,7 @@ public sealed class SyncPageDocumentDelta
 {
     public string PageId { get; set; } = string.Empty;
     public long TimestampUtcTicks { get; set; }
+    public long RevisionCounter { get; set; }
 
     public PaperBackground? Background { get; set; }
     public double? BackgroundSpacing { get; set; }
@@ -78,6 +87,8 @@ public sealed class SyncPageDocumentDelta
 
     public List<CanvasTodoList> UpsertedTodoLists { get; set; } = [];
     public List<string> DeletedTodoListIds { get; set; } = [];
+    public List<string> ModifiedTodoItemKeys { get; set; } = [];
+    public List<string> DeletedTodoItemKeys { get; set; } = [];
 
     public List<CanvasStopwatch> UpsertedStopwatches { get; set; } = [];
     public List<string> DeletedStopwatchIds { get; set; } = [];
@@ -100,11 +111,13 @@ public sealed class SyncPageDocumentDelta
 /// </summary>
 public sealed class SyncOperationPacket
 {
-    public int FormatVersion { get; set; } = 1;
+    public int FormatVersion { get; set; } = 2;
     public string OpId { get; set; } = Guid.NewGuid().ToString("N");
     public string NotebookId { get; set; } = string.Empty;
     public string DeviceId { get; set; } = string.Empty;
     public long TimestampUtcTicks { get; set; } = DateTime.UtcNow.Ticks;
+    public long RevisionCounter { get; set; }
+    public bool IsImmediateAttachment { get; set; }
 
     public SyncNotebookMetaOp? NotebookMeta { get; set; }
     public List<SyncSectionOp> SectionUpserts { get; set; } = [];
@@ -112,6 +125,15 @@ public sealed class SyncOperationPacket
     public List<SyncPageMetaOp> PageUpserts { get; set; } = [];
     public List<SyncDeletedEntity> DeletedPages { get; set; } = [];
     public List<SyncPageDocumentDelta> PageDeltas { get; set; } = [];
+    public List<SyncDeletedEntity> DeletedAssets { get; set; } = [];
+}
+
+public enum SyncNodeRole
+{
+    SoloLocal = 0,
+    Slave = 1,
+    Candidate = 2,
+    Master = 3
 }
 
 /// <summary>

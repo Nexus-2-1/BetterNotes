@@ -1450,12 +1450,57 @@ public sealed class NotebookRepository
 
     public void FlushAllNotebooksToCanonicalFiles()
     {
-        _syncEngine?.FlushAllOnShutdown(forceFlushAll: false);
+        _syncEngine?.CompactAllNow();
     }
 
     public void ShutdownSync()
     {
         _syncEngine?.Dispose();
+    }
+
+    /// <summary>
+    /// Flushes the notebook's local cache DB directly to a standalone, portable <c>.notes</c> file on demand.
+    /// </summary>
+    public bool ExportPortableNotebookCopy(string notebookId, string destinationPath)
+    {
+        if (_syncEngine != null && _syncEngine.ExportPortableCopy(notebookId, destinationPath))
+        {
+            return true;
+        }
+        INotebookStore? store;
+        lock (_storeLock) { _storeByNotebookId.TryGetValue(notebookId, out store); }
+        if (store == null) return false;
+        store.CopySnapshotToFile(destinationPath);
+        return true;
+    }
+
+    public bool IsNotebookCloudPlaceholder(string notebookId)
+    {
+        if (_syncEngine != null && _syncEngine.IsNotebookCloudPlaceholder(notebookId))
+        {
+            return true;
+        }
+        INotebookStore? store;
+        lock (_storeLock) { _storeByNotebookId.TryGetValue(notebookId, out store); }
+        return store != null && NotebookSyncEngine.IsCloudPlaceholderFile(store.FilePath);
+    }
+
+    public bool IsNotebookReadOnlyNewerSchema(string notebookId)
+    {
+        if (_syncEngine != null && _syncEngine.IsNotebookReadOnlyNewerSchema(notebookId))
+        {
+            return true;
+        }
+        INotebookStore? store;
+        lock (_storeLock) { _storeByNotebookId.TryGetValue(notebookId, out store); }
+        return store is NotebookFileStore nfs && nfs.IsReadOnlyNewerSchema;
+    }
+
+    public int GetNotebookFileSchemaVersion(string notebookId)
+    {
+        INotebookStore? store;
+        lock (_storeLock) { _storeByNotebookId.TryGetValue(notebookId, out store); }
+        return store is NotebookFileStore nfs ? nfs.FileSchemaVersion : NotebookFileStore.CurrentSchemaVersion;
     }
 
     // ==================== EMBEDDED PDF ASSETS ====================

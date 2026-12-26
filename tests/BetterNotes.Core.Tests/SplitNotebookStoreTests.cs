@@ -30,6 +30,7 @@ public sealed class SplitNotebookStoreTests : IDisposable
             syncDeviceId: "PC1_SPLIT",
             forceSyncAllPaths: true);
         repo1.SyncEngine!.JournalWriteDebounce = TimeSpan.Zero;
+        repo1.SyncEngine!.ElectionWaitWindow = TimeSpan.Zero;
 
         var nb = repo1.CreateNotebookInFolder("Physics", sharedDir, "#3B82F6", useSplitSections: true);
         Assert.True(repo1.IsNotebookSplitFormat(nb.Id));
@@ -56,10 +57,12 @@ public sealed class SplitNotebookStoreTests : IDisposable
         Assert.True(File.Exists(mechFile));
         Assert.True(File.Exists(opticsFile));
 
-        // Verify ONLY 1 tiny device journal file exists in .sync/<nbId>/devices
-        string devicesDir = Path.Combine(nbDir, ".sync", nb.Id, "devices");
-        var journalFiles = Directory.GetFiles(devicesDir, "*.sync.gz");
-        Assert.Single(journalFiles);
+        // Solo-Master Fast Path: zero .log files created in .Physics.sync!
+        string sidecarDir = NotebookSyncEngine.GetSidecarDirectoryPath(nb.FilePath);
+        if (Directory.Exists(sidecarDir))
+        {
+            Assert.Empty(Directory.GetFiles(sidecarDir, "*.log"));
+        }
 
         // Record Optics.bnsec timestamp, then edit ONLY Mechanics and flush -> Optics.bnsec must NOT be touched!
         DateTime opticsMtimeBefore = File.GetLastWriteTimeUtc(opticsFile);
@@ -78,6 +81,7 @@ public sealed class SplitNotebookStoreTests : IDisposable
             syncDeviceId: "PC2_SPLIT",
             forceSyncAllPaths: true);
         repo2.SyncEngine!.JournalWriteDebounce = TimeSpan.Zero;
+        repo2.SyncEngine!.ElectionWaitWindow = TimeSpan.Zero;
 
         var mountedStore = repo2.SyncEngine.MountNotebook(nb.FilePath, out var loadedOnPc2, prioritySectionId: sec2.Id);
         var splitStore2 = Assert.IsType<SplitNotebookStore>(mountedStore);
@@ -112,6 +116,7 @@ public sealed class SplitNotebookStoreTests : IDisposable
             syncDeviceId: "DEV_A",
             forceSyncAllPaths: true);
         repo1.SyncEngine!.JournalWriteDebounce = TimeSpan.Zero;
+        repo1.SyncEngine!.ElectionWaitWindow = TimeSpan.Zero;
 
         var nb1 = repo1.CreateNotebookInFolder("Math", sharedDir, "#2E7D32", useSplitSections: true);
         var sec = repo1.CreateSection(nb1.Id, "Calculus", "#0EA5E9");
@@ -126,6 +131,7 @@ public sealed class SplitNotebookStoreTests : IDisposable
             syncDeviceId: "DEV_B",
             forceSyncAllPaths: true);
         repo2.SyncEngine!.JournalWriteDebounce = TimeSpan.Zero;
+        repo2.SyncEngine!.ElectionWaitWindow = TimeSpan.Zero;
 
         var nb2 = repo2.OpenExistingNotebookFile(nb1.FilePath);
         Assert.Equal(nb1.Id, nb2.Id);

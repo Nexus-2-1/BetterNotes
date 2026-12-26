@@ -68,6 +68,8 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, (string FilePath, int SortOrder)> _deferredNotebookLinks = new(StringComparer.Ordinal);
     private readonly HashSet<string> _collapsedNotebookIds = [];
     private readonly HashSet<string> _collapsedPageIds = [];
+    private readonly HashSet<string> _warnedCloudPlaceholderIds = [];
+    private readonly HashSet<string> _warnedNewerSchemaIds = [];
     private List<DrawingToolPreset> _drawingTools = [];
     private List<uint> _penCustomColors = [];
     private List<uint> _markerCustomColors = [];
@@ -1886,8 +1888,36 @@ public partial class MainWindow : Window
         }
         else
         {
+            if (_currentNotebook != null)
+            {
+                var openedNb = _currentNotebook;
+                _ = Dispatcher.BeginInvoke(() => CheckNotebookSyncWarnings(openedNb), DispatcherPriority.ContextIdle);
+            }
             // Replay any remote OneDrive/.sync updates cleanly AFTER the window & last page are already open!
             _ = Dispatcher.BeginInvoke(() => _ = PollMultiUserSyncAsync(), DispatcherPriority.ContextIdle);
+        }
+    }
+
+    private void CheckNotebookSyncWarnings(Notebook nb)
+    {
+        if (string.IsNullOrWhiteSpace(nb.Id)) return;
+
+        if (_repository.IsNotebookReadOnlyNewerSchema(nb.Id) && _warnedNewerSchemaIds.Add(nb.Id))
+        {
+            int fileVer = _repository.GetNotebookFileSchemaVersion(nb.Id);
+            TxtSaveStatus.Text = "Read-only (update required)";
+            AppDialog.ShowInfo(
+                this,
+                "Update BetterNotes Required",
+                $"\"{nb.Name}\" uses a newer notebook format (schema v{fileVer}).\n\nIt has been opened in Read-Only mode to protect your data. Please update BetterNotes to edit this notebook.");
+        }
+
+        if (_repository.IsNotebookCloudPlaceholder(nb.Id) && _warnedCloudPlaceholderIds.Add(nb.Id))
+        {
+            AppDialog.ShowInfo(
+                this,
+                "OneDrive Files On-Demand Detected",
+                $"\"{nb.Name}\" is currently stored as a cloud-only OneDrive placeholder.\n\nTo prevent download freezes while taking notes, right-click \"{Path.GetFileName(nb.FilePath)}\" in File Explorer and enable \"Always keep on this device\".");
         }
     }
 
@@ -1924,6 +1954,7 @@ public partial class MainWindow : Window
             _notebooks = _notebooks.OrderBy(n => n.SortOrder).ToList();
         }
         TxtSaveStatus.Text = "Saved";
+        CheckNotebookSyncWarnings(loadedNb);
         return loadedNb;
     }
 
@@ -2158,7 +2189,7 @@ public partial class MainWindow : Window
         var miShowExplorer = new MenuItem { Header = "Show in Explorer" };
         miShowExplorer.Click += (_, _) => ShowNotebookInExplorer(nb);
         var miExport = new MenuItem { Header = "Export Notebook..." };
-        miExport.Click += (_, _) => OpenExportDialogForScope(nb, null, null, ExportScope.Notebook);
+        miExport.Click += (_, _) => _ = OpenExportDialogForScopeAsync(nb, null, null, ExportScope.Notebook);
         var miRename = new MenuItem { Header = "Rename Notebook" };
         miRename.Click += (_, _) => RenameNotebook(nb);
         var miUnlink = new MenuItem { Header = "Remove from List" };
@@ -2174,12 +2205,6 @@ public partial class MainWindow : Window
         ctx.Items.Add(miColor);
         ctx.Items.Add(miShowExplorer);
         ctx.Items.Add(miExport);
-        if (!_repository.IsNotebookSplitFormat(nb.Id))
-        {
-            var miSplit = new MenuItem { Header = "Split into Section Files (Faster Sync)..." };
-            miSplit.Click += (_, _) => _ = ConvertNotebookToSplitSectionsAsync(nb);
-            ctx.Items.Add(miSplit);
-        }
         ctx.Items.Add(new Separator());
         ctx.Items.Add(miRename);
         ctx.Items.Add(miUnlink);
@@ -2525,7 +2550,7 @@ public partial class MainWindow : Window
         var miColor = new MenuItem { Header = "Change Colour..." };
         miColor.Click += (_, _) => ChangeSectionColor(sec);
         var miExportSec = new MenuItem { Header = "Export Section..." };
-        miExportSec.Click += (_, _) => OpenExportDialogForScope(nb, sec, null, ExportScope.Section);
+        miExportSec.Click += (_, _) => _ = OpenExportDialogForScopeAsync(nb, sec, null, ExportScope.Section);
         var miDelete = new MenuItem
         {
             Header = "Delete Section",
@@ -3423,7 +3448,7 @@ public partial class MainWindow : Window
                 var ownerNb = nb ?? _currentNotebook;
                 var ownerSec = sec ?? _currentSection;
                 if (ownerNb == null || ownerSec == null) return;
-                OpenExportDialogForScope(ownerNb, ownerSec, page, ExportScope.Page);
+                _ = OpenExportDialogForScopeAsync(ownerNb, ownerSec, page, ExportScope.Page);
             };
             ctx.Items.Add(miExportPage);
         }
@@ -3923,6 +3948,12 @@ public partial class MainWindow : Window
     private void SaveCurrentPageNow(bool commitTextEdit = true)
     {
         if (_currentPage == null || !_hasUnsavedChanges) return;
+        if (_currentNotebook != null && _repository.IsNotebookReadOnlyNewerSchema(_currentNotebook.Id))
+        {
+            _hasUnsavedChanges = false;
+            TxtSaveStatus.Text = "Read-only (update required)";
+            return;
+        }
         if (_canvas.Document.PageId != _currentPage.Id)
         {
             _hasUnsavedChanges = false;
@@ -4044,7 +4075,14 @@ public partial class MainWindow : Window
 
         try
         {
-            _repository.FlushAllNotebooksToCanonicalFiles();
+            if (isCrash)
+            {
+                _repository.FlushAllNotebooksToCanonicalFiles();
+            }
+            else
+            {
+                _repository.ShutdownSync();
+            }
         }
         catch { }
     }
@@ -4123,19 +4161,7 @@ public partial class MainWindow : Window
     private void BtnExport_Click(object sender, RoutedEventArgs e)
     {
         if (_currentNotebook == null) return;
-        SaveCurrentPageNow();
-        ToolConfigPopup.IsOpen = false;
-        AddToolPopup.IsOpen = false;
-
-        var dlg = new ExportDialog(
-            this,
-            _repository,
-            _currentNotebook,
-            _currentSection,
-            _currentPage,
-            ExportScope.Notebook,
-            ExportFormat.Pdf);
-        dlg.ShowDialog();
+        _ = OpenExportDialogForScopeAsync(_currentNotebook, _currentSection, _currentPage, ExportScope.Notebook);
     }
 
     private void BtnSwitchToDraw_Click(object sender, RoutedEventArgs e)
@@ -5397,6 +5423,7 @@ public partial class MainWindow : Window
                 progressDlg = null;
                 CloseSettingsView();
                 ReloadHierarchyAndSelect(nb.Id, nb.Sections.FirstOrDefault()?.Id, nb.Sections.FirstOrDefault()?.Pages.FirstOrDefault()?.Id);
+                CheckNotebookSyncWarnings(nb);
                 return;
             }
 
@@ -5422,6 +5449,7 @@ public partial class MainWindow : Window
                     progressDlg.Close();
                     progressDlg = null;
                     ReloadHierarchyAndSelect(nb.Id, nb.Sections.FirstOrDefault()?.Id, nb.Sections.FirstOrDefault()?.Pages.FirstOrDefault()?.Id);
+                    CheckNotebookSyncWarnings(nb);
                     break;
                 }
                 case ImportNotesMode.ImportSectionsIntoNotebook:
@@ -6763,12 +6791,29 @@ public partial class MainWindow : Window
         _toastTimer.Start();
     }
 
-    private void OpenExportDialogForScope(Notebook nb, Section? sec, NotePage? page, ExportScope scope)
+    private async Task OpenExportDialogForScopeAsync(Notebook nb, Section? sec, NotePage? page, ExportScope scope)
     {
-        SaveCurrentPageNow();
+        // Flush ALL local in-memory state (active text edits, running stopwatches, unsaved strokes) into the local
+        // cache DB so every export (.notes, PDF, OneNote) includes 100% of data — even edits not yet synced to OneDrive.
+        if (_widgetsLayer?.FlushRunningStopwatchesToModels() == true)
+        {
+            _hasUnsavedChanges = true;
+        }
+        _canvas.CommitActiveTextEdit();
+        SaveCurrentPageNow(commitTextEdit: true);
+
         ToolConfigPopup.IsOpen = false;
         AddToolPopup.IsOpen = false;
-        var dlg = new ExportDialog(this, _repository, nb, sec, page, scope, ExportFormat.Pdf);
+
+        var loadedNb = await EnsureNotebookLoadedAsync(nb);
+        if (loadedNb == null) return;
+
+        var resolvedSec = sec != null ? loadedNb.Sections.FirstOrDefault(s => s.Id == sec.Id) ?? sec : null;
+        var resolvedPage = page != null && resolvedSec != null
+            ? resolvedSec.Pages.FirstOrDefault(p => p.Id == page.Id) ?? page
+            : page;
+
+        var dlg = new ExportDialog(this, _repository, loadedNb, resolvedSec, resolvedPage, scope, ExportFormat.Pdf);
         dlg.ShowDialog();
     }
 
@@ -7923,7 +7968,7 @@ public partial class MainWindow : Window
             var miColor = new MenuItem { Header = "Change Colour..." };
             miColor.Click += (_, _) => ChangeSectionColor(capturedSec);
             var miExport = new MenuItem { Header = "Export Section..." };
-            miExport.Click += (_, _) => OpenExportDialogForScope(capturedNb, capturedSec, null, ExportScope.Section);
+            miExport.Click += (_, _) => _ = OpenExportDialogForScopeAsync(capturedNb, capturedSec, null, ExportScope.Section);
             var miDelete = new MenuItem
             {
                 Header = "Delete Section",

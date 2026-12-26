@@ -1,6 +1,3 @@
-using System.IO.Compression;
-using System.Text;
-using System.Text.Json;
 using BetterNotes.Core.Models;
 using BetterNotes.Core.Storage;
 using Microsoft.Data.Sqlite;
@@ -8,24 +5,28 @@ using Microsoft.Data.Sqlite;
 namespace BetterNotes.Core.Sync;
 
 /// <summary>
-/// Hybrid zero-server multi-user sync engine for cloud-synced BetterNotes notebooks.
-/// Keeps a complete, portable <c>MyNotebook.notes</c> file alongside a hidden <c>.sync\&lt;notebookId&gt;\</c> folder
-/// with ONE compact journal file per device (<c>devices\&lt;deviceId&gt;.sync.gz</c>) and immutable SHA-256 assets
-/// (<c>assets\&lt;sha256&gt;.bin</c>).
-/// <para>
-/// Only activated for cloud/shared folders (OneDrive, Google Drive, Dropbox, iCloud, Nextcloud, SMB, etc.).
-/// Uses deterministic LWW <c>(TimestampUtcTicks, DeviceId)</c> versioning + item-level To-Do List merging so
-/// two PCs editing the same object always converge identically, with minimal file churn so OneDrive stays quiet.
-/// </para>
+/// Cloud-Synced Single-File SQLite Notes Engine (zero-server, single-process, OneDrive-friendly).
+///
+/// Layout in cloud folder:
+/// - <c>Notebook.notes</c> — Canonical self-contained SQLite DB (<c>journal_mode=DELETE</c>, <c>synchronous=FULL</c>,
+///   <c>auto_vacuum=INCREMENTAL</c>, <c>user_version=2</c>). Copying this single file anywhere works standalone.
+/// - <c>.Notebook.sync/</c> — Hidden transient sidecar directory (only used during active sync):
+///   - <c>master_&lt;deviceID&gt;.lock</c> — Master election &amp; 3-minute lazy UTC heartbeat (stale after 6 min).
+///   - <c>&lt;deviceID&gt;_&lt;sessionID&gt;.log</c> — Append-only CRC32-framed binary delta logs (Multi-User mode only).
+///
+/// Local device cache (<c>%LocalAppData%\BetterNotes\SyncCache\&lt;notebook_id&gt;.notes</c>):
+/// - UI reads/writes exclusively to the local cache DB; never holds a persistent handle on OneDrive's <c>Notebook.notes</c>.
+///
+/// Execution modes:
+/// - Solo-Master Fast Path: zero <c>.log</c> files written; compacts dirty deltas directly in-place into <c>Notebook.notes</c>
+///   every 60s (1 short transaction modifying only changed SQLite pages for optimal OneDrive differential sync).
+/// - Multi-User Mode: Slaves append 5s batches to CRC32-framed <c>.log</c> files; peers tail logs live via byte offsets;
+///   Master compacts all logs into <c>Notebook.notes</c> every 60s and deletes fully-merged logs idle &gt; 10 min.
+/// - Cheap Catch-Up: reads SQLite header byte offset 24 (4-byte change counter) without opening SQLite, then briefly
+///   <c>ATTACH</c>es <c>Notebook.notes</c> read-only to pull only <c>WHERE SyncSeq &gt; last_seen_sync_seq</c>.
 /// </summary>
 public sealed class NotebookSyncEngine : IDisposable
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        WriteIndented = false,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-    };
-
     private static readonly string[] CloudFolderMarkers =
     [
         "OneDrive", "Google Drive", "My Drive", "Dropbox", "iCloudDrive", "iCloud Drive",
@@ -36,32 +37,54 @@ public sealed class NotebookSyncEngine : IDisposable
     {
         public required string NotebookId { get; init; }
         public required string CanonicalNotesPath { get; init; }
-        public required string SyncRootHiddenDir { get; init; }
-        public required string NotebookSyncDir { get; init; }
+        public required string SyncSidecarDir { get; init; }
         public required string AssetsDir { get; init; }
-        public required string DevicesDir { get; init; }
-        public required string OwnJournalPath { get; init; }
+        public required string OwnLockPath { get; init; }
+        public required string OwnLogPath { get; init; }
+        public required string SessionId { get; init; }
         public required INotebookStore WorkingStore { get; init; }
+        public NotebookFileStore? SingleFileWorkingStore => WorkingStore as NotebookFileStore;
 
         public readonly object SyncLock = new();
         public readonly object FlushLock = new();
+
         public readonly Dictionary<string, PageDocument> LastEmittedPageSnapshots = new(StringComparer.Ordinal);
         public readonly Dictionary<string, Dictionary<string, (long Ticks, string DeviceId, bool IsDeleted)>> PageObjectVersions = new(StringComparer.Ordinal);
-        public readonly List<SyncOperationPacket> OwnJournalOps = [];
+
+        // 5-second RAM buffer of outgoing deltas not yet flushed to .log or PendingCompactionDeltas
+        public readonly List<SyncOperationPacket> RamBuffer = [];
+        // Deltas awaiting Master in-place compaction into Notebook.notes
+        public readonly List<SyncOperationPacket> PendingCompactionDeltas = [];
+        // OpIds already appended to OwnLogPath (prevents duplicate .log frames when switching Solo -> Multi-User)
+        public readonly HashSet<string> LoggedOpIds = new(StringComparer.Ordinal);
+        // Byte offsets tracked per peer .log file for live incremental tailing
+        public readonly Dictionary<string, long> PeerLogReadOffsets = new(StringComparer.OrdinalIgnoreCase);
+        // Byte offsets compacted into Notebook.notes by Master (used for safe 10-min idle log cleanup)
+        public readonly Dictionary<string, long> MasterCompactedLogOffsets = new(StringComparer.OrdinalIgnoreCase);
+
+        public SyncNodeRole Role { get; set; } = SyncNodeRole.Slave;
+        public DateTime CandidateStartedUtc { get; set; } = DateTime.MinValue;
+        public DateTime LastHeartbeatWriteUtc { get; set; } = DateTime.MinValue;
+        public DateTime LastRamFlushUtc { get; set; } = DateTime.UtcNow;
+        public DateTime LastCompactionUtc { get; set; } = DateTime.UtcNow;
         public DateTime LastActivityUtc { get; set; } = DateTime.UtcNow;
-        public DateTime LastJournalWriteUtc { get; set; } = DateTime.MinValue;
-        public bool JournalDirty { get; set; }
+        public uint? LastKnownCanonicalChangeCounter { get; set; }
+
         public bool DirtyForCanonicalFlush { get; set; }
+        public bool HasOtherActivePeers { get; set; }
+        public bool IsCloudPlaceholderWarning { get; set; }
+        public bool IsReadOnlyNewerSchema { get; set; }
         public bool NeedsPoll { get; set; }
-        public FileSystemWatcher? DevicesWatcher { get; set; }
-        public FileSystemWatcher? ConflictWatcher { get; set; }
+
+        public FileSystemWatcher? SidecarWatcher { get; set; }
+        public FileSystemWatcher? CanonicalWatcher { get; set; }
 
         public void Dispose()
         {
-            try { DevicesWatcher?.Dispose(); } catch { }
-            try { ConflictWatcher?.Dispose(); } catch { }
-            DevicesWatcher = null;
-            ConflictWatcher = null;
+            try { SidecarWatcher?.Dispose(); } catch { }
+            try { CanonicalWatcher?.Dispose(); } catch { }
+            SidecarWatcher = null;
+            CanonicalWatcher = null;
         }
     }
 
@@ -73,14 +96,26 @@ public sealed class NotebookSyncEngine : IDisposable
     public string MachineName { get; }
     public string SyncCacheDirectory { get; }
 
-    /// <summary>
-    /// Minimum interval between writes of this device's single .sync.gz journal while editing
-    /// (coalesces rapid edits into 1 tiny upload so OneDrive doesn't spam download notifications).
-    /// </summary>
-    public TimeSpan JournalWriteDebounce { get; set; } = TimeSpan.FromSeconds(4);
+    // Configurable timing intervals (exact spec defaults; tunable for fast automated tests)
+    public TimeSpan ElectionWaitWindow { get; set; } = TimeSpan.FromSeconds(15);
+    public TimeSpan MasterHeartbeatInterval { get; set; } = TimeSpan.FromMinutes(3);
+    public TimeSpan MasterStaleThreshold { get; set; } = TimeSpan.FromMinutes(6);
+    public TimeSpan RamBufferFlushInterval { get; set; } = TimeSpan.FromSeconds(5);
+    public TimeSpan CompactionInterval { get; set; } = TimeSpan.FromSeconds(60);
+    public TimeSpan LogCleanupIdleAge { get; set; } = TimeSpan.FromMinutes(10);
 
-    public TimeSpan IdleFlushDelay { get; set; } = TimeSpan.FromSeconds(25);
-    public TimeSpan ActiveDeviceWindow { get; set; } = TimeSpan.FromSeconds(60);
+    // Backwards-compatible aliases used by existing callers/tests
+    public TimeSpan JournalWriteDebounce
+    {
+        get => RamBufferFlushInterval;
+        set => RamBufferFlushInterval = value;
+    }
+
+    public TimeSpan IdleFlushDelay
+    {
+        get => CompactionInterval;
+        set => CompactionInterval = value;
+    }
 
     public NotebookSyncEngine(string deviceId, string syncCacheDirectory, string? machineName = null)
     {
@@ -90,11 +125,39 @@ public sealed class NotebookSyncEngine : IDisposable
         Directory.CreateDirectory(SyncCacheDirectory);
     }
 
+    public static string LoadOrCreateDeviceId(string appDataDir)
+    {
+        Directory.CreateDirectory(appDataDir);
+        string path = Path.Combine(appDataDir, "device.id");
+        try
+        {
+            if (File.Exists(path))
+            {
+                string existing = File.ReadAllText(path).Trim();
+                if (!string.IsNullOrWhiteSpace(existing))
+                {
+                    return SanitizeDeviceId(existing);
+                }
+            }
+        }
+        catch { }
+
+        string generated = SanitizeDeviceId($"{Environment.MachineName}_{Guid.NewGuid():N}"[..Math.Min(24, Environment.MachineName.Length + 9)]);
+        try { File.WriteAllText(path, generated); } catch { }
+        return generated;
+    }
+
     /// <summary>
-    /// Returns true when <paramref name="filePath"/> resides inside a cloud-synced folder
-    /// (OneDrive, Google Drive, Dropbox, iCloud, Nextcloud, Box, Syncthing) or network share (UNC).
-    /// Purely local folders return false so no hidden <c>.sync</c> folder is created there.
+    /// Computes the hidden per-notebook sidecar path <c>.Notebook.sync</c> next to <c>Notebook.notes</c>.
     /// </summary>
+    public static string GetSidecarDirectoryPath(string canonicalNotesPath)
+    {
+        string full = Path.GetFullPath(canonicalNotesPath);
+        string dir = Path.GetDirectoryName(full) ?? ".";
+        string baseName = Path.GetFileNameWithoutExtension(full);
+        return Path.Combine(dir, $".{baseName}.sync");
+    }
+
     public static bool IsCloudOrSharedPath(string? filePath)
     {
         if (string.IsNullOrWhiteSpace(filePath)) return false;
@@ -103,13 +166,11 @@ public sealed class NotebookSyncEngine : IDisposable
         try { full = Path.GetFullPath(filePath); }
         catch { return false; }
 
-        // Network share (\\server\share\...)
         if (full.StartsWith(@"\\", StringComparison.Ordinal))
         {
             return true;
         }
 
-        // Check standard Windows OneDrive environment variables first
         foreach (string envName in new[] { "OneDrive", "OneDriveCommercial", "OneDriveConsumer" })
         {
             string? envPath = Environment.GetEnvironmentVariable(envName);
@@ -124,7 +185,6 @@ public sealed class NotebookSyncEngine : IDisposable
             }
         }
 
-        // Check path segments for well-known cloud drive folder names
         string[] segments = full.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         foreach (string seg in segments)
         {
@@ -144,108 +204,69 @@ public sealed class NotebookSyncEngine : IDisposable
 
     public static bool HasExistingSyncFolder(string canonicalNotesPath, string notebookId)
     {
+        string sidecar = GetSidecarDirectoryPath(canonicalNotesPath);
+        if (Directory.Exists(sidecar)) return true;
+
         string? dir = Path.GetDirectoryName(canonicalNotesPath);
-        if (string.IsNullOrWhiteSpace(dir)) return false;
-        return Directory.Exists(Path.Combine(dir, ".sync", notebookId));
+        return !string.IsNullOrWhiteSpace(dir) && Directory.Exists(Path.Combine(dir, ".sync", notebookId));
     }
 
     /// <summary>
-    /// Removes an orphaned <c>.sync\&lt;notebookId&gt;</c> folder from <paramref name="oldCanonicalNotesPath"/>'s directory,
-    /// and removes the parent <c>.sync</c> folder too if it is now empty.
+    /// Removes orphaned <c>.Notebook.sync</c> (and legacy <c>.sync\&lt;notebookId&gt;</c>) directories
+    /// when a notebook is deleted, unlinked, or moved out of a cloud folder.
     /// </summary>
-    public static void CleanupOrphanedSyncFolder(string? oldCanonicalNotesPath, string? notebookId)
+    public static void CleanupOrphanedSyncFolder(string oldCanonicalNotesPath, string notebookId)
     {
-        if (string.IsNullOrWhiteSpace(oldCanonicalNotesPath) || string.IsNullOrWhiteSpace(notebookId)) return;
-
+        if (string.IsNullOrWhiteSpace(oldCanonicalNotesPath)) return;
         try
         {
+            string sidecar = GetSidecarDirectoryPath(oldCanonicalNotesPath);
+            if (Directory.Exists(sidecar))
+            {
+                Directory.Delete(sidecar, recursive: true);
+            }
+
             string? dir = Path.GetDirectoryName(oldCanonicalNotesPath);
-            if (string.IsNullOrWhiteSpace(dir)) return;
-
-            string syncRoot = Path.Combine(dir, ".sync");
-            string nbSyncDir = Path.Combine(syncRoot, notebookId);
-            if (Directory.Exists(nbSyncDir))
+            if (!string.IsNullOrWhiteSpace(dir))
             {
-                Directory.Delete(nbSyncDir, recursive: true);
-            }
-
-            if (Directory.Exists(syncRoot) &&
-                Directory.GetFileSystemEntries(syncRoot).Length == 0)
-            {
-                Directory.Delete(syncRoot, recursive: false);
-            }
-        }
-        catch { }
-    }
-
-    public static string LoadOrCreateDeviceId(string appDataDir)
-    {
-        Directory.CreateDirectory(appDataDir);
-        string idFile = Path.Combine(appDataDir, "sync_device_id.txt");
-        try
-        {
-            if (File.Exists(idFile))
-            {
-                string existing = File.ReadAllText(idFile).Trim();
-                if (!string.IsNullOrWhiteSpace(existing))
+                string legacySyncRoot = Path.Combine(dir, ".sync");
+                string legacyNbDir = Path.Combine(legacySyncRoot, notebookId);
+                if (Directory.Exists(legacyNbDir))
                 {
-                    return SanitizeDeviceId(existing);
+                    Directory.Delete(legacyNbDir, recursive: true);
+                }
+                if (Directory.Exists(legacySyncRoot) && !Directory.EnumerateFileSystemEntries(legacySyncRoot).Any())
+                {
+                    Directory.Delete(legacySyncRoot, recursive: false);
                 }
             }
         }
         catch { }
-
-        string generated = SanitizeDeviceId($"{Environment.MachineName}_{Guid.NewGuid().ToString("N")[..8]}");
-        try { File.WriteAllText(idFile, generated); } catch { }
-        return generated;
     }
 
-    public static string SanitizeDeviceId(string? raw)
+    private static string SanitizeDeviceId(string raw)
     {
-        string s = string.IsNullOrWhiteSpace(raw) ? Guid.NewGuid().ToString("N")[..12] : raw.Trim();
-        var sb = new StringBuilder(s.Length);
-        foreach (char c in s)
-        {
-            if (char.IsLetterOrDigit(c) || c == '-' || c == '_') sb.Append(c);
-            else sb.Append('_');
-        }
-        string cleaned = sb.ToString().Trim('_');
-        return string.IsNullOrWhiteSpace(cleaned) ? "Device" : cleaned;
+        if (string.IsNullOrWhiteSpace(raw)) return "dev-" + Guid.NewGuid().ToString("N")[..8];
+        var chars = raw.Trim().Select(c => char.IsLetterOrDigit(c) || c == '-' || c == '_' ? c : '_').ToArray();
+        return chars.Length == 0 ? "dev-" + Guid.NewGuid().ToString("N")[..8] : new string(chars);
     }
 
     public string GetWorkingCachePath(string notebookId)
-    {
-        return Path.Combine(SyncCacheDirectory, $"{notebookId}.notes");
-    }
+        => Path.Combine(SyncCacheDirectory, $"{notebookId}.notes");
 
     public string GetSplitWorkingManifestPath(string notebookId)
-    {
-        return Path.Combine(SyncCacheDirectory, notebookId, "manifest.notes");
-    }
+        => Path.Combine(SyncCacheDirectory, "split", notebookId, "manifest.notes");
 
     public bool HasLocalWorkingCache(string notebookId)
-    {
-        if (string.IsNullOrWhiteSpace(notebookId)) return false;
-        try
-        {
-            string singlePath = GetWorkingCachePath(notebookId);
-            if (File.Exists(singlePath) && new FileInfo(singlePath).Length > 0) return true;
-            string splitPath = GetSplitWorkingManifestPath(notebookId);
-            return File.Exists(splitPath) && new FileInfo(splitPath).Length > 0;
-        }
-        catch
-        {
-            return false;
-        }
-    }
+        => !string.IsNullOrWhiteSpace(notebookId) &&
+           (File.Exists(GetWorkingCachePath(notebookId)) || File.Exists(GetSplitWorkingManifestPath(notebookId)));
 
     /// <summary>
-    /// Detects Windows OneDrive / Cloud Files On-Demand unhydrated placeholder files
-    /// whose bytes are not currently local on disk (opening them blocks until downloaded).
+    /// Detects Windows OneDrive Files On-Demand cloud-only placeholders (<c>FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS</c>,
+    /// <c>FILE_ATTRIBUTE_RECALL_ON_OPEN</c>, <c>FILE_ATTRIBUTE_OFFLINE</c>).
     /// </summary>
     public static bool IsCloudPlaceholderFile(string filePath)
     {
-        if (string.IsNullOrWhiteSpace(filePath)) return false;
         try
         {
             if (!File.Exists(filePath)) return false;
@@ -261,6 +282,17 @@ public sealed class NotebookSyncEngine : IDisposable
         }
     }
 
+    public SyncNodeRole GetNotebookRole(string notebookId)
+        => TryGetEntry(notebookId, out var entry) ? entry.Role : SyncNodeRole.SoloLocal;
+
+    public bool IsNotebookCloudPlaceholder(string notebookId)
+        => TryGetEntry(notebookId, out var entry) && entry.IsCloudPlaceholderWarning;
+
+    public bool IsNotebookReadOnlyNewerSchema(string notebookId)
+        => TryGetEntry(notebookId, out var entry) && entry.IsReadOnlyNewerSchema;
+
+    // ==================== MOUNTING & LOCAL CACHE ====================
+
     public INotebookStore MountNotebook(
         string canonicalNotesPath,
         out Notebook loadedNotebook,
@@ -269,10 +301,9 @@ public sealed class NotebookSyncEngine : IDisposable
         bool deferRemoteSync = false)
     {
         string fullCanonical = Path.GetFullPath(canonicalNotesPath);
-        string notebookDir = Path.GetDirectoryName(fullCanonical) ?? SyncCacheDirectory;
         bool canonicalIsCloudPlaceholder = IsCloudPlaceholderFile(fullCanonical);
 
-        // Detect Format v2 split-section notebook (.notes JSON manifest + per-section .bnsec files)
+        // Preserve read/write support for any legacy split-format notebooks while defaulting new ones to single-file SQLite
         bool isSplit = !canonicalIsCloudPlaceholder && SplitNotebookStore.IsSplitManifestFile(fullCanonical);
         if (!isSplit && canonicalIsCloudPlaceholder && !string.IsNullOrWhiteSpace(knownNotebookId) &&
             File.Exists(GetSplitWorkingManifestPath(knownNotebookId)))
@@ -281,8 +312,6 @@ public sealed class NotebookSyncEngine : IDisposable
         }
 
         string? existingId = null;
-        // If canonical file is a cloud-only OneDrive placeholder and we already know its NotebookId + have a local working cache,
-        // do NOT open the cloud placeholder synchronously (that would trigger a blocking OneDrive download).
         if (canonicalIsCloudPlaceholder && !string.IsNullOrWhiteSpace(knownNotebookId) && HasLocalWorkingCache(knownNotebookId))
         {
             existingId = knownNotebookId;
@@ -295,13 +324,11 @@ public sealed class NotebookSyncEngine : IDisposable
                 if (SplitNotebookStore.IsSplitManifestFile(fullCanonical))
                 {
                     isSplit = true;
-                    var bootstrapSplit = new SplitNotebookStore(fullCanonical);
-                    existingId = bootstrapSplit.LoadNotebook().Id;
+                    existingId = new SplitNotebookStore(fullCanonical).LoadNotebook().Id;
                 }
                 else
                 {
-                    var bootstrapStore = new NotebookFileStore(fullCanonical);
-                    existingId = bootstrapStore.LoadNotebook().Id;
+                    existingId = new NotebookFileStore(fullCanonical).LoadNotebook().Id;
                 }
             }
             else if (!isSplit && SplitNotebookStore.IsSplitManifestFile(fullCanonical))
@@ -312,11 +339,10 @@ public sealed class NotebookSyncEngine : IDisposable
 
         string notebookId = existingId;
         INotebookStore workingStore;
+        bool isReadOnlyNewerSchema = false;
 
         if (isSplit)
         {
-            // Format v2 Split-Section Sync Store:
-            // Only reads the ~2 KB manifest immediately; section .bnsec files are lazily hydrated on demand!
             string workingManifestPath = GetSplitWorkingManifestPath(notebookId);
             workingStore = new SplitNotebookStore(fullCanonical, workingManifestPath: workingManifestPath, useWalMode: true);
         }
@@ -325,65 +351,63 @@ public sealed class NotebookSyncEngine : IDisposable
             string workingPath = GetWorkingCachePath(notebookId);
             string stampPath = workingPath + ".stamp";
             bool workingExisted = File.Exists(workingPath);
+
             if (!workingExisted && File.Exists(fullCanonical))
             {
                 CopyFileWithRetry(fullCanonical, workingPath);
                 SplitNotebookStore.WriteFileStamp(fullCanonical, stampPath);
             }
 
-            // Local working cache uses WAL mode so background canonical backups (BackupDatabase)
-            // never block UI page additions, saves, or page switches with SQLITE_BUSY!
             var singleStore = new NotebookFileStore(workingPath, useWalMode: true);
-            if (workingExisted &&
+            isReadOnlyNewerSchema = singleStore.IsReadOnlyNewerSchema;
+
+            if (!isReadOnlyNewerSchema &&
+                workingExisted &&
                 File.Exists(fullCanonical) &&
                 !canonicalIsCloudPlaceholder &&
                 !SplitNotebookStore.FileStampMatches(fullCanonical, stampPath))
             {
+                // Fast incremental catch-up via read-only ATTACH first; fallback to merge for legacy v1 files without SyncSeq
                 try
                 {
-                    var canonicalStore = new NotebookFileStore(fullCanonical);
-                    NotebookSyncMerger.MergeNotebookStores(singleStore, canonicalStore);
+                    var (pulled, _, _) = singleStore.PullMissingChangesFromCanonical(fullCanonical);
+                    if (pulled == 0 && singleStore.GetSyncStateInt("last_seen_sync_seq") == 0)
+                    {
+                        var canonicalStore = new NotebookFileStore(fullCanonical);
+                        NotebookSyncMerger.MergeNotebookStores(singleStore, canonicalStore);
+                    }
                     SplitNotebookStore.WriteFileStamp(fullCanonical, stampPath);
                 }
                 catch { }
             }
+
             workingStore = singleStore;
         }
 
-        string hiddenSyncRoot = Path.Combine(notebookDir, ".sync");
-        string nbSyncDir = Path.Combine(hiddenSyncRoot, notebookId);
-        string assetsDir = Path.Combine(nbSyncDir, "assets");
-        string devicesDir = Path.Combine(nbSyncDir, "devices");
-        string ownJournalPath = Path.Combine(devicesDir, $"{DeviceId}.sync.gz");
+        string sidecarDir = GetSidecarDirectoryPath(fullCanonical);
+        string assetsDir = Path.Combine(sidecarDir, "assets");
+        string sessionId = Guid.NewGuid().ToString("N")[..8];
+        string ownLockPath = Path.Combine(sidecarDir, $"master_{DeviceId}.lock");
+        string ownLogPath = Path.Combine(sidecarDir, $"{DeviceId}_{sessionId}.log");
 
-        EnsureHiddenSyncDirectory(hiddenSyncRoot, nbSyncDir, assetsDir, devicesDir);
+        EnsureHiddenSidecarDirectory(sidecarDir);
 
         var entry = new SyncedNotebookEntry
         {
             NotebookId = notebookId,
             CanonicalNotesPath = fullCanonical,
-            SyncRootHiddenDir = hiddenSyncRoot,
-            NotebookSyncDir = nbSyncDir,
+            SyncSidecarDir = sidecarDir,
             AssetsDir = assetsDir,
-            DevicesDir = devicesDir,
-            OwnJournalPath = ownJournalPath,
-            WorkingStore = workingStore
+            OwnLockPath = ownLockPath,
+            OwnLogPath = ownLogPath,
+            SessionId = sessionId,
+            WorkingStore = workingStore,
+            IsCloudPlaceholderWarning = canonicalIsCloudPlaceholder,
+            IsReadOnlyNewerSchema = isReadOnlyNewerSchema,
+            LastKnownCanonicalChangeCounter = canonicalIsCloudPlaceholder
+                ? null
+                : NotebookFileStore.ReadSqliteFileChangeCounter(fullCanonical)
         };
-
-        // Load our own existing journal ops if present (keeps recent 24h ops for offline peers)
-        if (File.Exists(ownJournalPath))
-        {
-            try
-            {
-                var ownJournal = ReadDeviceJournal(ownJournalPath);
-                if (ownJournal != null)
-                {
-                    long cutoff = DateTime.UtcNow.AddHours(-24).Ticks;
-                    entry.OwnJournalOps.AddRange(ownJournal.Ops.Where(o => o.TimestampUtcTicks >= cutoff));
-                }
-            }
-            catch { }
-        }
 
         lock (_entriesLock)
         {
@@ -394,40 +418,33 @@ public sealed class NotebookSyncEngine : IDisposable
             _entries[notebookId] = entry;
         }
 
-        // 0. For split-section notebooks, lazily hydrate ONLY the priority (last-opened) section first
-        //    so startup never downloads untouched .bnsec files from OneDrive!
-        string? startupOnlySectionId = null;
         if (workingStore.IsSplitFormat)
         {
             var preNb = workingStore.LoadNotebook();
-            startupOnlySectionId = !string.IsNullOrWhiteSpace(prioritySectionId) &&
-                                   preNb.Sections.Any(s => s.Id == prioritySectionId)
+            string? secId = !string.IsNullOrWhiteSpace(prioritySectionId) && preNb.Sections.Any(s => s.Id == prioritySectionId)
                 ? prioritySectionId
                 : preNb.Sections.FirstOrDefault()?.Id;
-            if (!string.IsNullOrWhiteSpace(startupOnlySectionId))
+            if (!string.IsNullOrWhiteSpace(secId)) workingStore.WarmSection(secId);
+        }
+
+        // Start election & watchers immediately; defer heavy conflict/log scans on startup fast-path
+        if (!isReadOnlyNewerSchema)
+        {
+            AdvanceMasterElectionInternal(entry);
+            if (!deferRemoteSync)
             {
-                workingStore.WarmSection(startupOnlySectionId);
+                ReadAllPeerLogsIntoWorkingCacheInternal(entry);
+                if (entry.Role == SyncNodeRole.Master)
+                {
+                    MergeOneDriveConflictCopiesInternal(entry);
+                }
             }
         }
 
-        // 1 & 2. When deferRemoteSync is true (startup fast-path), skip blocking conflict scans & remote journal replay
-        //        so the last-opened page renders immediately; the post-open background sync poll replays them seamlessly!
-        if (!deferRemoteSync)
-        {
-            MergeOneDriveConflictCopiesInternal(entry);
-            ApplyRemoteOpsInternal(entry, startupOnlySectionId);
-        }
-
-        // 3. Per-page baseline snapshots are seeded lazily on demand (when a page is loaded or saved)
-        //    so mounting large notebooks never deserializes hundreds of untouched pages.
-        entry.LastEmittedPageSnapshots.Clear();
-
-        // 4. Start lightweight filesystem watchers
         StartWatchers(entry);
 
         loadedNotebook = workingStore.LoadNotebook();
         loadedNotebook.FilePath = fullCanonical;
-
         return workingStore;
     }
 
@@ -496,17 +513,9 @@ public sealed class NotebookSyncEngine : IDisposable
 
         lock (entry.FlushLock)
         {
-            if (flushBeforeUnmount)
+            if (flushBeforeUnmount && !entry.IsReadOnlyNewerSchema)
             {
-                bool journalDirty;
-                bool canonicalDirty;
-                lock (entry.SyncLock)
-                {
-                    journalDirty = entry.JournalDirty;
-                    canonicalDirty = entry.DirtyForCanonicalFlush;
-                }
-                if (journalDirty) FlushOwnJournalUnderFlushLock(entry, isActive: false);
-                if (canonicalDirty) TryFlushCanonicalUnderFlushLock(entry);
+                FlushSingleEntryOnShutdownLocked(entry, forceFlushCanonical: false);
             }
             lock (entry.SyncLock)
             {
@@ -527,16 +536,39 @@ public sealed class NotebookSyncEngine : IDisposable
         }
     }
 
-    // ==================== LOCAL EDIT RECORDING ====================
+    /// <summary>
+    /// Exports a standalone, portable single-file <c>.notes</c> copy directly from the local cache DB (Spec §7).
+    /// </summary>
+    public bool ExportPortableCopy(string notebookId, string destinationPath)
+    {
+        if (!TryGetEntry(notebookId, out var entry)) return false;
+        lock (entry.FlushLock)
+        {
+            entry.WorkingStore.CopySnapshotToFile(destinationPath);
+            return true;
+        }
+    }
 
+    // ==================== LOCAL EDIT RECORDING (RAM BUFFER + IMMEDIATE ATTACHMENTS) ====================
+
+    private long NextRevision(SyncedNotebookEntry entry)
+    {
+        return entry.SingleFileWorkingStore?.NextLamportRevision() ?? DateTime.UtcNow.Ticks;
+    }
+
+    /// <summary>
+    /// Large attachments (PDFs / Images) bypass the 5-second RAM buffer and are persisted immediately
+    /// to local cache + sidecar/canonical sync target before returning (Spec §6A).
+    /// </summary>
     public void RecordAssetEmbedded(string notebookId, string assetId, byte[] bytes)
     {
         if (string.IsNullOrWhiteSpace(assetId) || bytes.Length == 0) return;
-        if (!TryGetEntry(notebookId, out var entry)) return;
+        if (!TryGetEntry(notebookId, out var entry) || entry.IsReadOnlyNewerSchema) return;
 
+        // Immediately write binary attachment outside the 5-second RAM buffer
+        MirrorAssetToSidecar(entry, assetId, bytes);
         lock (entry.SyncLock)
         {
-            MirrorAssetToSyncFolder(entry, assetId, bytes);
             entry.DirtyForCanonicalFlush = true;
             entry.LastActivityUtc = DateTime.UtcNow;
         }
@@ -544,11 +576,13 @@ public sealed class NotebookSyncEngine : IDisposable
 
     public void RecordPageDocumentSaved(string notebookId, PageDocument document, NotePage? pageMeta = null)
     {
-        if (!TryGetEntry(notebookId, out var entry)) return;
+        if (!TryGetEntry(notebookId, out var entry) || entry.IsReadOnlyNewerSchema) return;
 
+        bool hasNewAttachment = false;
         lock (entry.SyncLock)
         {
             long nowTicks = DateTime.UtcNow.Ticks;
+            long rev = NextRevision(entry);
             entry.LastEmittedPageSnapshots.TryGetValue(document.PageId, out var previous);
 
             var delta = NotebookSyncMerger.ComputePageDelta(
@@ -556,16 +590,18 @@ public sealed class NotebookSyncEngine : IDisposable
                 document,
                 nowTicks,
                 assetId => entry.WorkingStore.GetEmbeddedAssetFileName(assetId, document.PageId));
+            delta.RevisionCounter = rev;
 
             foreach (string assetId in delta.ReferencedAssets.Keys)
             {
+                hasNewAttachment = true;
                 string assetPath = Path.Combine(entry.AssetsDir, $"{assetId}.bin");
                 if (!File.Exists(assetPath))
                 {
                     var bytes = entry.WorkingStore.TryReadEmbeddedBytes(assetId, document.PageId);
                     if (bytes is { Length: > 0 })
                     {
-                        MirrorAssetToSyncFolder(entry, assetId, bytes);
+                        MirrorAssetToSidecar(entry, assetId, bytes);
                     }
                 }
             }
@@ -576,7 +612,6 @@ public sealed class NotebookSyncEngine : IDisposable
                 return;
             }
 
-            // Stamp local LWW versions so incoming older remote ops can NEVER overwrite our newer local edits
             if (hasPageDelta)
             {
                 var versions = GetOrLoadPageObjectVersions(entry, document.PageId);
@@ -588,57 +623,85 @@ public sealed class NotebookSyncEngine : IDisposable
             {
                 NotebookId = notebookId,
                 DeviceId = DeviceId,
-                TimestampUtcTicks = nowTicks
+                TimestampUtcTicks = nowTicks,
+                RevisionCounter = rev,
+                IsImmediateAttachment = hasNewAttachment
             };
 
             if (pageMeta != null)
             {
-                packet.PageUpserts.Add(ToSyncPageOp(pageMeta, nowTicks));
+                packet.PageUpserts.Add(ToSyncPageOp(pageMeta, nowTicks, rev, DeviceId));
             }
             if (hasPageDelta)
             {
                 packet.PageDeltas.Add(delta);
             }
 
-            QueueOperationInternal(entry, packet);
+            BufferOutgoingPacketLocked(entry, packet);
             entry.LastEmittedPageSnapshots[document.PageId] = NotebookSyncMerger.CloneDocument(document);
+        }
+
+        // Large attachments bypass the 5-second RAM buffer and flush immediately!
+        // Also flush immediately when RamBufferFlushInterval == TimeSpan.Zero (fast deterministic tests).
+        if (hasNewAttachment || RamBufferFlushInterval <= TimeSpan.Zero)
+        {
+            lock (entry.FlushLock)
+            {
+                UpdatePeerPresenceInternal(entry);
+                FlushRamBufferUnderFlushLock(entry, forceImmediate: true);
+            }
         }
     }
 
     public void RecordNotebookMetadataChanged(string notebookId, Notebook nb)
     {
-        if (!TryGetEntry(notebookId, out var entry)) return;
+        if (!TryGetEntry(notebookId, out var entry) || entry.IsReadOnlyNewerSchema) return;
 
         lock (entry.SyncLock)
         {
             long nowTicks = DateTime.UtcNow.Ticks;
-            QueueOperationInternal(entry, new SyncOperationPacket
+            long rev = NextRevision(entry);
+            BufferOutgoingPacketLocked(entry, new SyncOperationPacket
             {
                 NotebookId = notebookId,
                 DeviceId = DeviceId,
                 TimestampUtcTicks = nowTicks,
+                RevisionCounter = rev,
                 NotebookMeta = new SyncNotebookMetaOp
                 {
                     Name = nb.Name,
                     ColorHex = nb.ColorHex,
-                    UpdatedAtUtcTicks = nowTicks
+                    UpdatedAtUtcTicks = nowTicks,
+                    RevisionCounter = rev,
+                    DeviceId = DeviceId
                 }
             });
+        }
+        bool flushNow = RamBufferFlushInterval <= TimeSpan.Zero;
+        if (flushNow)
+        {
+            lock (entry.FlushLock)
+            {
+                UpdatePeerPresenceInternal(entry);
+                FlushRamBufferUnderFlushLock(entry, forceImmediate: true);
+            }
         }
     }
 
     public void RecordSectionUpserted(string notebookId, Section sec)
     {
-        if (!TryGetEntry(notebookId, out var entry)) return;
+        if (!TryGetEntry(notebookId, out var entry) || entry.IsReadOnlyNewerSchema) return;
 
         lock (entry.SyncLock)
         {
             long nowTicks = DateTime.UtcNow.Ticks;
-            QueueOperationInternal(entry, new SyncOperationPacket
+            long rev = NextRevision(entry);
+            BufferOutgoingPacketLocked(entry, new SyncOperationPacket
             {
                 NotebookId = notebookId,
                 DeviceId = DeviceId,
                 TimestampUtcTicks = nowTicks,
+                RevisionCounter = rev,
                 SectionUpserts =
                 [
                     new SyncSectionOp
@@ -649,7 +712,9 @@ public sealed class NotebookSyncEngine : IDisposable
                         ColorHex = sec.ColorHex,
                         CreatedAtUtc = sec.CreatedAtUtc,
                         SortOrder = sec.SortOrder,
-                        UpdatedAtUtcTicks = nowTicks
+                        UpdatedAtUtcTicks = nowTicks,
+                        RevisionCounter = rev,
+                        DeviceId = DeviceId
                     }
                 ]
             });
@@ -658,17 +723,22 @@ public sealed class NotebookSyncEngine : IDisposable
 
     public void RecordSectionsUpserted(string notebookId, IReadOnlyList<Section> sections)
     {
-        if (sections.Count == 0 || !TryGetEntry(notebookId, out var entry)) return;
+        if (sections.Count == 0 || !TryGetEntry(notebookId, out var entry) || entry.IsReadOnlyNewerSchema) return;
 
         lock (entry.SyncLock)
         {
             long nowTicks = DateTime.UtcNow.Ticks;
-            QueueOperationInternal(entry, new SyncOperationPacket
+            long rev = NextRevision(entry);
+            var packet = new SyncOperationPacket
             {
                 NotebookId = notebookId,
                 DeviceId = DeviceId,
                 TimestampUtcTicks = nowTicks,
-                SectionUpserts = sections.Select(sec => new SyncSectionOp
+                RevisionCounter = rev
+            };
+            foreach (var sec in sections)
+            {
+                packet.SectionUpserts.Add(new SyncSectionOp
                 {
                     Id = sec.Id,
                     NotebookId = notebookId,
@@ -676,92 +746,135 @@ public sealed class NotebookSyncEngine : IDisposable
                     ColorHex = sec.ColorHex,
                     CreatedAtUtc = sec.CreatedAtUtc,
                     SortOrder = sec.SortOrder,
-                    UpdatedAtUtcTicks = nowTicks
-                }).ToList()
-            });
+                    UpdatedAtUtcTicks = nowTicks,
+                    RevisionCounter = rev,
+                    DeviceId = DeviceId
+                });
+            }
+            BufferOutgoingPacketLocked(entry, packet);
         }
     }
 
     public void RecordSectionDeleted(string notebookId, string sectionId)
     {
-        if (!TryGetEntry(notebookId, out var entry)) return;
+        if (!TryGetEntry(notebookId, out var entry) || entry.IsReadOnlyNewerSchema) return;
 
         lock (entry.SyncLock)
         {
             long nowTicks = DateTime.UtcNow.Ticks;
-            QueueOperationInternal(entry, new SyncOperationPacket
+            long rev = NextRevision(entry);
+            BufferOutgoingPacketLocked(entry, new SyncOperationPacket
             {
                 NotebookId = notebookId,
                 DeviceId = DeviceId,
                 TimestampUtcTicks = nowTicks,
-                DeletedSections = [new SyncDeletedEntity { Id = sectionId, DeletedAtUtcTicks = nowTicks }]
+                RevisionCounter = rev,
+                DeletedSections = [new SyncDeletedEntity { Id = sectionId, DeletedAtUtcTicks = nowTicks, RevisionCounter = rev, DeviceId = DeviceId }]
             });
         }
     }
 
     public void RecordPageMetadataUpserted(string notebookId, NotePage page)
     {
-        if (!TryGetEntry(notebookId, out var entry)) return;
+        if (!TryGetEntry(notebookId, out var entry) || entry.IsReadOnlyNewerSchema) return;
 
         lock (entry.SyncLock)
         {
             long nowTicks = DateTime.UtcNow.Ticks;
-            QueueOperationInternal(entry, new SyncOperationPacket
+            long rev = NextRevision(entry);
+            BufferOutgoingPacketLocked(entry, new SyncOperationPacket
             {
                 NotebookId = notebookId,
                 DeviceId = DeviceId,
                 TimestampUtcTicks = nowTicks,
-                PageUpserts = [ToSyncPageOp(page, nowTicks)]
+                RevisionCounter = rev,
+                PageUpserts = [ToSyncPageOp(page, nowTicks, rev, DeviceId)]
             });
         }
     }
 
     public void RecordPagesMetadataUpserted(string notebookId, IReadOnlyList<NotePage> pages)
     {
-        if (pages.Count == 0 || !TryGetEntry(notebookId, out var entry)) return;
+        if (pages.Count == 0 || !TryGetEntry(notebookId, out var entry) || entry.IsReadOnlyNewerSchema) return;
 
         lock (entry.SyncLock)
         {
             long nowTicks = DateTime.UtcNow.Ticks;
-            QueueOperationInternal(entry, new SyncOperationPacket
+            long rev = NextRevision(entry);
+            var packet = new SyncOperationPacket
             {
                 NotebookId = notebookId,
                 DeviceId = DeviceId,
                 TimestampUtcTicks = nowTicks,
-                PageUpserts = pages.Select(p => ToSyncPageOp(p, nowTicks)).ToList()
-            });
+                RevisionCounter = rev
+            };
+            foreach (var p in pages) packet.PageUpserts.Add(ToSyncPageOp(p, nowTicks, rev, DeviceId));
+            BufferOutgoingPacketLocked(entry, packet);
         }
     }
 
     public void RecordPageDeleted(string notebookId, string pageId)
     {
-        if (!TryGetEntry(notebookId, out var entry)) return;
+        if (!TryGetEntry(notebookId, out var entry) || entry.IsReadOnlyNewerSchema) return;
 
         lock (entry.SyncLock)
         {
             long nowTicks = DateTime.UtcNow.Ticks;
+            long rev = NextRevision(entry);
             entry.LastEmittedPageSnapshots.Remove(pageId);
-            QueueOperationInternal(entry, new SyncOperationPacket
+            entry.PageObjectVersions.Remove(pageId);
+            BufferOutgoingPacketLocked(entry, new SyncOperationPacket
             {
                 NotebookId = notebookId,
                 DeviceId = DeviceId,
                 TimestampUtcTicks = nowTicks,
-                DeletedPages = [new SyncDeletedEntity { Id = pageId, DeletedAtUtcTicks = nowTicks }]
+                RevisionCounter = rev,
+                DeletedPages = [new SyncDeletedEntity { Id = pageId, DeletedAtUtcTicks = nowTicks, RevisionCounter = rev, DeviceId = DeviceId }]
             });
         }
     }
 
-    // ==================== PERIODIC SYNC TICK & LEADER FLUSH ====================
+    public void RecordPagesDeleted(string notebookId, IReadOnlyList<string> pageIds)
+    {
+        if (pageIds.Count == 0 || !TryGetEntry(notebookId, out var entry) || entry.IsReadOnlyNewerSchema) return;
+
+        lock (entry.SyncLock)
+        {
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long rev = NextRevision(entry);
+            var packet = new SyncOperationPacket
+            {
+                NotebookId = notebookId,
+                DeviceId = DeviceId,
+                TimestampUtcTicks = nowTicks,
+                RevisionCounter = rev
+            };
+            foreach (var pid in pageIds)
+            {
+                entry.LastEmittedPageSnapshots.Remove(pid);
+                entry.PageObjectVersions.Remove(pid);
+                packet.DeletedPages.Add(new SyncDeletedEntity { Id = pid, DeletedAtUtcTicks = nowTicks, RevisionCounter = rev, DeviceId = DeviceId });
+            }
+            BufferOutgoingPacketLocked(entry, packet);
+        }
+    }
+
+    private static void BufferOutgoingPacketLocked(SyncedNotebookEntry entry, SyncOperationPacket packet)
+    {
+        entry.RamBuffer.Add(packet);
+        entry.DirtyForCanonicalFlush = true;
+        entry.LastActivityUtc = DateTime.UtcNow;
+        entry.WorkingStore.MarkSyncOpApplied(packet.OpId);
+    }
+
+    // ==================== ASYNC TIMER POLLING, ELECTION, COMPACTION & CATCH-UP ====================
 
     public List<SyncCycleResult> PollAllNotebooks(bool allowIdleCanonicalFlush = true)
     {
+        var results = new List<SyncCycleResult>();
         List<SyncedNotebookEntry> snapshot;
-        lock (_entriesLock)
-        {
-            snapshot = _entries.Values.ToList();
-        }
+        lock (_entriesLock) snapshot = _entries.Values.ToList();
 
-        var results = new List<SyncCycleResult>(snapshot.Count);
         foreach (var entry in snapshot)
         {
             results.Add(PollEntry(entry, allowIdleCanonicalFlush));
@@ -778,54 +891,74 @@ public sealed class NotebookSyncEngine : IDisposable
     private SyncCycleResult PollEntry(SyncedNotebookEntry entry, bool allowIdleCanonicalFlush)
     {
         var result = new SyncCycleResult { NotebookId = entry.NotebookId };
+        if (entry.IsReadOnlyNewerSchema) return result;
 
-        // All disk / OneDrive I/O runs under FlushLock (NOT SyncLock) so UI page adds, saves,
-        // and page switches NEVER block waiting for a multi-second OneDrive flush or backup!
         lock (entry.FlushLock)
         {
-            bool shouldWriteJournal;
-            lock (entry.SyncLock)
-            {
-                entry.NeedsPoll = false;
-                shouldWriteJournal = entry.JournalDirty &&
-                                     (DateTime.UtcNow - entry.LastJournalWriteUtc) >= JournalWriteDebounce;
-            }
+            // Refresh cloud placeholder attribute status
+            entry.IsCloudPlaceholderWarning = IsCloudPlaceholderFile(entry.CanonicalNotesPath);
 
-            // 1. Flush any pending local journal ops to our single <deviceId>.sync.gz file (debounced)
-            if (shouldWriteJournal)
-            {
-                FlushOwnJournalUnderFlushLock(entry, isActive: true);
-            }
+            // 1. Master election & 3-minute lazy heartbeat (Spec §5)
+            AdvanceMasterElectionInternal(entry);
 
-            // 2. Detect & auto-merge any OneDrive conflict copies (<Notebook>-PC2.notes)
-            var (mergedConflicts, conflictHierChanged, conflictPages) = MergeOneDriveConflictCopiesInternal(entry);
-            result.MergedConflictCopies = mergedConflicts;
-            result.HierarchyChanged |= conflictHierChanged;
-            foreach (var pid in conflictPages) result.ChangedPageIds.Add(pid);
+            // 2. Detect peer activity & flush 5-second RAM buffer (Spec §6A / §6B / §6C)
+            UpdatePeerPresenceInternal(entry);
+            FlushRamBufferUnderFlushLock(entry, forceImmediate: false);
 
-            // 3. Apply any new remote ops from other devices' <deviceId>.sync.gz journals
-            var (appliedOps, opsHierChanged, opsPages) = ApplyRemoteOpsInternal(entry);
-            result.AppliedRemoteOps = appliedOps;
+            // 3. Live reading of peer framed .log files (Slaves & Master both read peer logs via byte offsets!)
+            var (appliedOps, opsHierChanged, opsPages) = ReadAllPeerLogsIntoWorkingCacheInternal(entry);
+            result.AppliedRemoteOps += appliedOps;
             result.HierarchyChanged |= opsHierChanged;
             foreach (var pid in opsPages) result.ChangedPageIds.Add(pid);
 
-            // 4. Single-leader idle flush to canonical .notes file (runs completely outside SyncLock!)
-            bool shouldFlushCanonical;
-            lock (entry.SyncLock)
+            // 4. Cheap Catch-Up from Notebook.notes via byte-offset-24 SQLite change counter (Spec §6D)
+            if (entry.SingleFileWorkingStore != null && !entry.IsCloudPlaceholderWarning)
             {
-                shouldFlushCanonical = allowIdleCanonicalFlush &&
-                                       entry.DirtyForCanonicalFlush &&
-                                       !entry.JournalDirty &&
-                                       (DateTime.UtcNow - entry.LastActivityUtc) >= IdleFlushDelay;
-            }
-            if (shouldFlushCanonical && IsElectedLeaderInternal(entry))
-            {
-                if (TryFlushCanonicalUnderFlushLock(entry))
+                uint? currentCounter = NotebookFileStore.ReadSqliteFileChangeCounter(entry.CanonicalNotesPath);
+                if (currentCounter.HasValue && currentCounter != entry.LastKnownCanonicalChangeCounter)
                 {
-                    result.FlushedToCanonicalNotes = true;
-                    lock (entry.SyncLock)
+                    var (pulled, pullHier, pullPages) = entry.SingleFileWorkingStore.PullMissingChangesFromCanonical(entry.CanonicalNotesPath);
+                    entry.LastKnownCanonicalChangeCounter = currentCounter;
+                    if (pulled > 0)
                     {
-                        PruneOldOwnJournalOpsInternal(entry);
+                        result.AppliedRemoteOps += pulled;
+                        result.HierarchyChanged |= pullHier;
+                        foreach (var pid in pullPages)
+                        {
+                            result.ChangedPageIds.Add(pid);
+                            lock (entry.SyncLock)
+                            {
+                                entry.LastEmittedPageSnapshots[pid] = entry.WorkingStore.LoadPageDocument(pid);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Master-only duties: Conflict copy auto-heal, 60s compaction into Notebook.notes, log & tombstone cleanup!
+            if (entry.Role == SyncNodeRole.Master)
+            {
+                var (mergedConflicts, conflictHier, conflictPages) = MergeOneDriveConflictCopiesInternal(entry);
+                result.MergedConflictCopies += mergedConflicts;
+                result.HierarchyChanged |= conflictHier;
+                foreach (var pid in conflictPages) result.ChangedPageIds.Add(pid);
+
+                bool dueForCompaction;
+                lock (entry.SyncLock)
+                {
+                    bool hasWork = entry.DirtyForCanonicalFlush || entry.PendingCompactionDeltas.Count > 0;
+                    dueForCompaction = allowIdleCanonicalFlush &&
+                                       hasWork &&
+                                       (DateTime.UtcNow - entry.LastCompactionUtc) >= CompactionInterval;
+                }
+
+                if (dueForCompaction)
+                {
+                    if (CompactToCanonicalNotesUnderFlushLock(entry))
+                    {
+                        result.FlushedToCanonicalNotes = true;
+                        CleanupIdleMergedLogsInternal(entry);
+                        RunPeriodicTombstonePruningInternal(entry);
                     }
                 }
             }
@@ -834,235 +967,480 @@ public sealed class NotebookSyncEngine : IDisposable
         return result;
     }
 
-    /// <summary>
-    /// Flushes all pending journals and writes every dirty notebook to its canonical <c>.notes</c> file immediately.
-    /// Called on normal close, crash handlers, and ProcessExit so 0% work is ever lost.
-    /// </summary>
-    public void FlushAllOnShutdown(bool forceFlushAll = false)
+    // ==================== MASTER ELECTION & LAZY HEARTBEAT (SPEC §5) ====================
+
+    private void AdvanceMasterElectionInternal(SyncedNotebookEntry entry)
     {
-        List<SyncedNotebookEntry> snapshot;
-        lock (_entriesLock)
+        EnsureHiddenSidecarDirectory(entry.SyncSidecarDir);
+        DateTime now = DateTime.UtcNow;
+
+        var activeLocks = ScanMasterLocksAndPruneStaleInternal(entry.SyncSidecarDir, now);
+        bool hasOtherActiveMaster = activeLocks.Any(l => !string.Equals(l.DeviceId, DeviceId, StringComparison.OrdinalIgnoreCase));
+
+        if (entry.Role == SyncNodeRole.Master)
         {
-            snapshot = _entries.Values.ToList();
+            // Check if a lower-ID competing master appeared due to offline split-brain
+            string? lowerCompetitor = activeLocks
+                .Where(l => string.CompareOrdinal(l.DeviceId, DeviceId) < 0)
+                .Select(l => l.DeviceId)
+                .FirstOrDefault();
+
+            if (lowerCompetitor != null)
+            {
+                // Yield Master cleanly to alphabetically lower DeviceId!
+                TryDeleteFileWithRetry(entry.OwnLockPath);
+                entry.Role = SyncNodeRole.Slave;
+                return;
+            }
+
+            // Lazy heartbeat: refresh UTC timestamp every 3 minutes
+            if (!File.Exists(entry.OwnLockPath) || (now - entry.LastHeartbeatWriteUtc) >= MasterHeartbeatInterval)
+            {
+                WriteMasterLockTimestamp(entry.OwnLockPath, now);
+                entry.LastHeartbeatWriteUtc = now;
+            }
+            return;
         }
 
-        foreach (var entry in snapshot)
+        if (entry.Role == SyncNodeRole.Candidate)
         {
-            try
+            // If a strictly lower active lock already exists, step down immediately
+            if (activeLocks.Any(l => string.CompareOrdinal(l.DeviceId, DeviceId) < 0))
             {
-                lock (entry.FlushLock)
+                TryDeleteFileWithRetry(entry.OwnLockPath);
+                entry.Role = SyncNodeRole.Slave;
+                return;
+            }
+
+            // Wait full 15-second Wait-and-Verify window before taking Master ownership
+            if ((now - entry.CandidateStartedUtc) >= ElectionWaitWindow)
+            {
+                // Re-scan after wait window
+                activeLocks = ScanMasterLocksAndPruneStaleInternal(entry.SyncSidecarDir, now);
+                string? winner = activeLocks
+                    .OrderBy(l => l.DeviceId, StringComparer.Ordinal)
+                    .Select(l => l.DeviceId)
+                    .FirstOrDefault();
+
+                if (string.Equals(winner, DeviceId, StringComparison.OrdinalIgnoreCase))
                 {
-                    bool writeJournal;
-                    bool flushCanonical;
-                    lock (entry.SyncLock)
-                    {
-                        writeJournal = entry.JournalDirty;
-                        flushCanonical = entry.DirtyForCanonicalFlush || forceFlushAll;
-                    }
-                    if (writeJournal)
-                    {
-                        FlushOwnJournalUnderFlushLock(entry, isActive: false);
-                    }
-                    if (flushCanonical)
-                    {
-                        TryFlushCanonicalUnderFlushLock(entry);
-                    }
+                    entry.Role = SyncNodeRole.Master;
+                    WriteMasterLockTimestamp(entry.OwnLockPath, now);
+                    entry.LastHeartbeatWriteUtc = now;
+                }
+                else
+                {
+                    TryDeleteFileWithRetry(entry.OwnLockPath);
+                    entry.Role = SyncNodeRole.Slave;
                 }
             }
-            catch { }
-        }
-    }
-
-    public void FlushAllJournalsNow()
-    {
-        List<SyncedNotebookEntry> snapshot;
-        lock (_entriesLock)
-        {
-            snapshot = _entries.Values.ToList();
+            return;
         }
 
-        foreach (var entry in snapshot)
+        // Currently Slave: if NO active master lock exists, start a Wait-and-Verify election!
+        if (!hasOtherActiveMaster)
         {
-            lock (entry.FlushLock)
+            WriteMasterLockTimestamp(entry.OwnLockPath, now);
+            entry.LastHeartbeatWriteUtc = now;
+            entry.CandidateStartedUtc = now;
+            if (ElectionWaitWindow <= TimeSpan.Zero)
             {
-                bool dirty;
-                lock (entry.SyncLock) dirty = entry.JournalDirty;
-                if (dirty)
-                {
-                    FlushOwnJournalUnderFlushLock(entry, isActive: true);
-                }
+                entry.Role = SyncNodeRole.Master;
+            }
+            else
+            {
+                entry.Role = SyncNodeRole.Candidate;
             }
         }
     }
 
-    // ==================== INTERNALS ====================
-
-    private bool TryGetEntry(string notebookId, out SyncedNotebookEntry entry)
+    private List<(string DeviceId, string LockPath, DateTime TimestampUtc)> ScanMasterLocksAndPruneStaleInternal(string sidecarDir, DateTime nowUtc)
     {
-        lock (_entriesLock)
-        {
-            return _entries.TryGetValue(notebookId, out entry!);
-        }
-    }
+        var active = new List<(string DeviceId, string LockPath, DateTime TimestampUtc)>();
+        if (!Directory.Exists(sidecarDir)) return active;
 
-    private Dictionary<string, (long Ticks, string DeviceId, bool IsDeleted)> GetOrLoadPageObjectVersions(
-        SyncedNotebookEntry entry,
-        string pageId)
-    {
-        if (!entry.PageObjectVersions.TryGetValue(pageId, out var map))
-        {
-            map = entry.WorkingStore.LoadPageObjectVersions(pageId);
-            entry.PageObjectVersions[pageId] = map;
-        }
-        return map;
-    }
+        string[] lockFiles;
+        try { lockFiles = Directory.GetFiles(sidecarDir, "master_*.lock", SearchOption.TopDirectoryOnly); }
+        catch { return active; }
 
-    private static void EnsureHiddenSyncDirectory(
-        string hiddenSyncRoot,
-        string nbSyncDir,
-        string assetsDir,
-        string devicesDir)
-    {
-        bool rootCreated = !Directory.Exists(hiddenSyncRoot);
-        Directory.CreateDirectory(hiddenSyncRoot);
-        if (rootCreated || (File.GetAttributes(hiddenSyncRoot) & FileAttributes.Hidden) == 0)
+        foreach (string path in lockFiles)
         {
-            try
+            string fileName = Path.GetFileNameWithoutExtension(path); // master_<deviceId>
+            if (!fileName.StartsWith("master_", StringComparison.OrdinalIgnoreCase)) continue;
+            string lockDevId = fileName["master_".Length..];
+            if (string.IsNullOrWhiteSpace(lockDevId)) continue;
+
+            DateTime ts = ReadMasterLockTimestamp(path);
+            if ((nowUtc - ts) > MasterStaleThreshold)
             {
-                File.SetAttributes(hiddenSyncRoot, File.GetAttributes(hiddenSyncRoot) | FileAttributes.Hidden);
+                // Stale (> 6 minutes without heartbeat): delete cleanly!
+                TryDeleteFileWithRetry(path);
+                continue;
             }
-            catch { }
+
+            active.Add((lockDevId, path, ts));
         }
 
-        Directory.CreateDirectory(nbSyncDir);
-        Directory.CreateDirectory(assetsDir);
-        Directory.CreateDirectory(devicesDir);
+        return active;
     }
 
-    private static void SeedPageSnapshots(SyncedNotebookEntry entry)
-    {
-        entry.LastEmittedPageSnapshots.Clear();
-        var nb = entry.WorkingStore.LoadNotebook();
-        foreach (var sec in nb.Sections)
-        {
-            foreach (var page in sec.Pages)
-            {
-                entry.LastEmittedPageSnapshots[page.Id] = entry.WorkingStore.LoadPageDocument(page.Id);
-            }
-        }
-    }
-
-    private void StartWatchers(SyncedNotebookEntry entry)
+    private static void WriteMasterLockTimestamp(string lockPath, DateTime utcNow)
     {
         try
         {
-            var devWatcher = new FileSystemWatcher(entry.DevicesDir, "*.sync.gz")
+            SyncDeltaLog.ExecuteWithBackoff(() =>
             {
-                IncludeSubdirectories = false,
-                NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.CreationTime
-            };
-            devWatcher.Created += (_, _) => entry.NeedsPoll = true;
-            devWatcher.Changed += (_, _) => entry.NeedsPoll = true;
-            devWatcher.Renamed += (_, _) => entry.NeedsPoll = true;
-            devWatcher.EnableRaisingEvents = true;
-            entry.DevicesWatcher = devWatcher;
-        }
-        catch { }
-
-        try
-        {
-            string? parentDir = Path.GetDirectoryName(entry.CanonicalNotesPath);
-            if (!string.IsNullOrWhiteSpace(parentDir) && Directory.Exists(parentDir))
-            {
-                var confWatcher = new FileSystemWatcher(parentDir, "*.notes")
-                {
-                    IncludeSubdirectories = false,
-                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.CreationTime
-                };
-                confWatcher.Created += (_, _) => entry.NeedsPoll = true;
-                confWatcher.Renamed += (_, _) => entry.NeedsPoll = true;
-                confWatcher.EnableRaisingEvents = true;
-                entry.ConflictWatcher = confWatcher;
-            }
+                File.WriteAllText(lockPath, utcNow.ToString("O"));
+            });
         }
         catch { }
     }
 
-    private void QueueOperationInternal(SyncedNotebookEntry entry, SyncOperationPacket packet)
+    private static DateTime ReadMasterLockTimestamp(string lockPath)
     {
-        entry.OwnJournalOps.Add(packet);
-        entry.WorkingStore.MarkSyncOpApplied(packet.OpId);
-        entry.JournalDirty = true;
-        entry.DirtyForCanonicalFlush = true;
-        entry.LastActivityUtc = DateTime.UtcNow;
-
-        // When debounce is zero (tests/explicit immediate sync), write synchronously;
-        // otherwise let the background PollEntry tick flush to OneDrive without blocking the UI thread.
-        if (JournalWriteDebounce <= TimeSpan.Zero)
+        try
         {
-            WriteOwnJournalInternal(entry, isActive: true);
+            string text = File.ReadAllText(lockPath).Trim();
+            if (DateTime.TryParse(text, null, System.Globalization.DateTimeStyles.RoundtripKind, out var dt))
+            {
+                return dt.ToUniversalTime();
+            }
+            return File.GetLastWriteTimeUtc(lockPath);
+        }
+        catch
+        {
+            try { return File.GetLastWriteTimeUtc(lockPath); }
+            catch { return DateTime.MinValue; }
         }
     }
 
-    private void FlushOwnJournalUnderFlushLock(SyncedNotebookEntry entry, bool isActive)
+    // ==================== RAM BUFFER FLUSH (SOLO-MASTER FAST PATH VS MULTI-USER LOGS) ====================
+
+    private void UpdatePeerPresenceInternal(SyncedNotebookEntry entry)
     {
-        List<SyncOperationPacket> opsSnapshot;
-        int opCountBefore;
+        if (!Directory.Exists(entry.SyncSidecarDir))
+        {
+            entry.HasOtherActivePeers = false;
+            return;
+        }
+
+        try
+        {
+            string ownLogPrefix = $"{DeviceId}_";
+            bool anyPeerLog = Directory.EnumerateFiles(entry.SyncSidecarDir, "*.log", SearchOption.TopDirectoryOnly)
+                .Any(f => !Path.GetFileName(f).StartsWith(ownLogPrefix, StringComparison.OrdinalIgnoreCase));
+            bool anyPeerLock = Directory.EnumerateFiles(entry.SyncSidecarDir, "master_*.lock", SearchOption.TopDirectoryOnly)
+                .Any(f => !string.Equals(Path.GetFileName(f), $"master_{DeviceId}.lock", StringComparison.OrdinalIgnoreCase));
+            entry.HasOtherActivePeers = anyPeerLog || anyPeerLock;
+        }
+        catch
+        {
+            entry.HasOtherActivePeers = false;
+        }
+    }
+
+    private void FlushRamBufferUnderFlushLock(SyncedNotebookEntry entry, bool forceImmediate)
+    {
+        List<SyncOperationPacket> batch;
+        List<SyncOperationPacket>? backfilledForPeers = null;
         lock (entry.SyncLock)
         {
-            opsSnapshot = entry.OwnJournalOps.ToList();
-            opCountBefore = entry.OwnJournalOps.Count;
-        }
-
-        if (WriteOwnJournalSnapshot(entry, opsSnapshot, isActive))
-        {
-            lock (entry.SyncLock)
+            bool timeElapsed = (DateTime.UtcNow - entry.LastRamFlushUtc) >= RamBufferFlushInterval;
+            if (entry.RamBuffer.Count > 0 && (forceImmediate || timeElapsed))
             {
-                if (entry.OwnJournalOps.Count == opCountBefore)
+                batch = entry.RamBuffer.ToList();
+                entry.RamBuffer.Clear();
+                entry.LastRamFlushUtc = DateTime.UtcNow;
+                entry.PendingCompactionDeltas.AddRange(batch);
+            }
+            else
+            {
+                batch = [];
+            }
+
+            // If a second peer just appeared while Master had uncompacted solo deltas, backfill them to OwnLogPath
+            // so the peer receives them live in seconds instead of waiting up to 60s for compaction!
+            if (entry.HasOtherActivePeers && entry.PendingCompactionDeltas.Count > 0)
+            {
+                var unlogged = entry.PendingCompactionDeltas
+                    .Where(p => string.Equals(p.DeviceId, DeviceId, StringComparison.OrdinalIgnoreCase) && !entry.LoggedOpIds.Contains(p.OpId))
+                    .ToList();
+                if (unlogged.Count > 0)
                 {
-                    entry.JournalDirty = false;
+                    backfilledForPeers = unlogged;
                 }
-                entry.LastJournalWriteUtc = DateTime.UtcNow;
             }
         }
-    }
 
-    private void WriteOwnJournalInternal(SyncedNotebookEntry entry, bool isActive)
-    {
-        // Called only while SyncLock is already held (zero-debounce tests or conflict merge)
-        var opsSnapshot = entry.OwnJournalOps.ToList();
-        if (WriteOwnJournalSnapshot(entry, opsSnapshot, isActive))
+        if (batch.Count == 0 && backfilledForPeers == null) return;
+
+        // Spec §6B — Solo-Master Fast Path (Zero Sidecar Churn):
+        // If Master and no other active peer .log files or locks exist, DO NOT write any .log file!
+        if (entry.Role == SyncNodeRole.Master && !entry.HasOtherActivePeers)
         {
-            entry.JournalDirty = false;
-            entry.LastJournalWriteUtc = DateTime.UtcNow;
+            // Large attachments bypass the 60s compaction window and commit to Notebook.notes right away!
+            if (forceImmediate && batch.Any(p => p.IsImmediateAttachment))
+            {
+                CompactToCanonicalNotesUnderFlushLock(entry);
+            }
+            return;
         }
-    }
 
-    private bool WriteOwnJournalSnapshot(SyncedNotebookEntry entry, List<SyncOperationPacket> opsSnapshot, bool isActive)
-    {
+        // Spec §6C — Multi-User Mode (Slave, Candidate, or Master with active peers):
+        // Append CRC32-framed delta batch to .Notebook.sync/<deviceID>_<sessionID>.log
+        var toWrite = new List<SyncOperationPacket>();
+        lock (entry.SyncLock)
+        {
+            if (backfilledForPeers != null)
+            {
+                foreach (var p in backfilledForPeers)
+                {
+                    if (entry.LoggedOpIds.Add(p.OpId)) toWrite.Add(p);
+                }
+            }
+            foreach (var p in batch)
+            {
+                if (entry.LoggedOpIds.Add(p.OpId)) toWrite.Add(p);
+            }
+        }
+
+        if (toWrite.Count == 0) return;
+
         try
         {
-            EnsureHiddenSyncDirectory(entry.SyncRootHiddenDir, entry.NotebookSyncDir, entry.AssetsDir, entry.DevicesDir);
+            EnsureHiddenSidecarDirectory(entry.SyncSidecarDir);
+            SyncDeltaLog.AppendFrames(entry.OwnLogPath, toWrite);
+        }
+        catch { }
+    }
 
-            var journal = new SyncDeviceJournal
-            {
-                NotebookId = entry.NotebookId,
-                DeviceId = DeviceId,
-                MachineName = MachineName,
-                LastModifiedUtcTicks = DateTime.UtcNow.Ticks,
-                IsActive = isActive,
-                Ops = opsSnapshot
-            };
+    // ==================== LIVE PEER LOG READING (SPEC §6C) ====================
 
-            string tempPath = Path.Combine(entry.DevicesDir, $".{DeviceId}.{Guid.NewGuid():N}.tmp");
-            byte[] utf8 = JsonSerializer.SerializeToUtf8Bytes(journal, JsonOptions);
-            using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
-            using (var gz = new GZipStream(fs, CompressionLevel.Fastest))
+    private (int AppliedOps, bool HierarchyChanged, HashSet<string> ChangedPages) ReadAllPeerLogsIntoWorkingCacheInternal(SyncedNotebookEntry entry)
+    {
+        int applied = 0;
+        bool hierarchyChanged = false;
+        var changedPages = new HashSet<string>(StringComparer.Ordinal);
+
+        if (!Directory.Exists(entry.SyncSidecarDir)) return (0, false, changedPages);
+
+        string[] logFiles;
+        try { logFiles = Directory.GetFiles(entry.SyncSidecarDir, "*.log", SearchOption.TopDirectoryOnly); }
+        catch { return (0, false, changedPages); }
+
+        string ownLogPrefix = $"{DeviceId}_";
+
+        foreach (string logPath in logFiles)
+        {
+            string fileName = Path.GetFileName(logPath);
+            if (fileName.StartsWith(ownLogPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+
+            entry.PeerLogReadOffsets.TryGetValue(logPath, out long offset);
+            List<SyncOperationPacket> newPackets;
+            try
             {
-                gz.Write(utf8, 0, utf8.Length);
+                newPackets = SyncDeltaLog.ReadValidFrames(logPath, ref offset);
+            }
+            catch
+            {
+                continue;
             }
 
-            File.Move(tempPath, entry.OwnJournalPath, overwrite: true);
+            entry.PeerLogReadOffsets[logPath] = offset;
+            if (newPackets.Count == 0) continue;
+
+            // Apply peer deltas directly into our local cache DB for near-instant UI updates!
+            int cnt;
+            bool hier;
+            HashSet<string> pages;
+            if (entry.SingleFileWorkingStore != null)
+            {
+                (cnt, _, hier, pages) = entry.SingleFileWorkingStore.ApplyDeltaPacketsInPlace(
+                    newPackets,
+                    assetId => TryReadSidecarAsset(entry, assetId));
+            }
+            else
+            {
+                (cnt, hier, pages) = ApplyPacketsToGenericStoreInternal(entry, newPackets);
+            }
+
+            if (cnt > 0)
+            {
+                applied += cnt;
+                hierarchyChanged |= hier;
+                foreach (var pid in pages)
+                {
+                    changedPages.Add(pid);
+                    lock (entry.SyncLock)
+                    {
+                        entry.LastEmittedPageSnapshots[pid] = entry.WorkingStore.LoadPageDocument(pid);
+                    }
+                }
+
+                // If we are Master, queue these peer deltas for the next Notebook.notes compaction too!
+                if (entry.Role == SyncNodeRole.Master)
+                {
+                    lock (entry.SyncLock)
+                    {
+                        entry.PendingCompactionDeltas.AddRange(newPackets);
+                        entry.DirtyForCanonicalFlush = true;
+                    }
+                }
+            }
+        }
+
+        return (applied, hierarchyChanged, changedPages);
+    }
+
+    private (int AppliedCount, bool HierarchyChanged, HashSet<string> ChangedPages) ApplyPacketsToGenericStoreInternal(
+        SyncedNotebookEntry entry,
+        IReadOnlyList<SyncOperationPacket> packets)
+    {
+        int count = 0;
+        bool hierChanged = false;
+        var changedPages = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var packet in packets)
+        {
+            if (string.IsNullOrWhiteSpace(packet.OpId) || entry.WorkingStore.IsSyncOpApplied(packet.OpId)) continue;
+            if (packet.NotebookMeta != null)
+            {
+                var nb = entry.WorkingStore.LoadNotebook();
+                nb.Name = packet.NotebookMeta.Name;
+                nb.ColorHex = packet.NotebookMeta.ColorHex;
+                entry.WorkingStore.SaveMetadata(nb);
+                hierChanged = true;
+            }
+            foreach (var sec in packet.SectionUpserts)
+            {
+                entry.WorkingStore.UpsertSection(new Section { Id = sec.Id, NotebookId = sec.NotebookId, Name = sec.Name, ColorHex = sec.ColorHex, CreatedAtUtc = sec.CreatedAtUtc, SortOrder = sec.SortOrder });
+                hierChanged = true;
+            }
+            foreach (var del in packet.DeletedSections)
+            {
+                entry.WorkingStore.DeleteSection(del.Id);
+                hierChanged = true;
+            }
+            foreach (var pg in packet.PageUpserts)
+            {
+                entry.WorkingStore.UpsertPageMetadata(new NotePage { Id = pg.Id, SectionId = pg.SectionId, Title = pg.Title, CreatedAtUtc = pg.CreatedAtUtc, UpdatedAtUtc = pg.UpdatedAtUtc, SortOrder = pg.SortOrder, IndentLevel = pg.IndentLevel });
+                hierChanged = true;
+            }
+            foreach (var del in packet.DeletedPages)
+            {
+                entry.WorkingStore.DeletePage(del.Id);
+                hierChanged = true;
+                changedPages.Add(del.Id);
+            }
+            foreach (var delta in packet.PageDeltas)
+            {
+                foreach (var (assetId, fileName) in delta.ReferencedAssets)
+                {
+                    if (!entry.WorkingStore.HasEmbeddedPdf(assetId, delta.PageId))
+                    {
+                        var bytes = TryReadSidecarAsset(entry, assetId);
+                        if (bytes is { Length: > 0 })
+                        {
+                            entry.WorkingStore.StoreEmbeddedAsset(assetId, fileName, bytes, delta.PageId);
+                        }
+                    }
+                }
+                var doc = entry.WorkingStore.LoadPageDocument(delta.PageId);
+                var versions = GetOrLoadPageObjectVersions(entry, delta.PageId);
+                var updated = new Dictionary<string, (long Ticks, string DeviceId, bool IsDeleted)>(StringComparer.Ordinal);
+                if (NotebookSyncMerger.ApplyPageDelta(doc, delta, packet.DeviceId, versions, updated))
+                {
+                    entry.WorkingStore.SavePageDocument(doc);
+                    changedPages.Add(delta.PageId);
+                }
+                if (updated.Count > 0) entry.WorkingStore.SavePageObjectVersions(delta.PageId, updated);
+            }
+            entry.WorkingStore.MarkSyncOpApplied(packet.OpId);
+            count++;
+        }
+        return (count, hierChanged, changedPages);
+    }
+
+    // ==================== MASTER IN-PLACE COMPACTION INTO NOTEBOOK.NOTES (SPEC §6B & §6C) ====================
+
+    private bool CompactToCanonicalNotesUnderFlushLock(SyncedNotebookEntry entry)
+    {
+        if (entry.IsReadOnlyNewerSchema || entry.IsCloudPlaceholderWarning) return false;
+
+        // First make sure all peer logs have been read up to their latest valid offset
+        ReadAllPeerLogsIntoWorkingCacheInternal(entry);
+
+        List<SyncOperationPacket> toCompact;
+        lock (entry.SyncLock)
+        {
+            if (entry.RamBuffer.Count > 0)
+            {
+                entry.PendingCompactionDeltas.AddRange(entry.RamBuffer);
+                entry.RamBuffer.Clear();
+            }
+            toCompact = entry.PendingCompactionDeltas.ToList();
+        }
+
+        try
+        {
+            if (entry.WorkingStore.IsSplitFormat)
+            {
+                entry.WorkingStore.CopySnapshotToFile(entry.CanonicalNotesPath);
+            }
+            else if (File.Exists(entry.CanonicalNotesPath) && toCompact.Count > 0)
+            {
+                // Open Notebook.notes directly in DELETE/FULL mode, apply ONLY the incremental deltas in ONE short
+                // transaction assigning monotonic SyncSeq, and IMMEDIATELY close Notebook.notes!
+                var canonicalStore = new NotebookFileStore(entry.CanonicalNotesPath, useWalMode: false);
+                var (_, maxSeq, _, _) = canonicalStore.ApplyDeltaPacketsInPlace(
+                    toCompact,
+                    assetId => entry.WorkingStore.TryReadEmbeddedBytes(assetId) ?? TryReadSidecarAsset(entry, assetId));
+
+                // Keep local cache's last_seen_sync_seq aligned with canonical so we don't re-pull our own writes
+                if (entry.SingleFileWorkingStore != null && maxSeq > 0)
+                {
+                    entry.SingleFileWorkingStore.SetSyncStateInt("last_seen_sync_seq", maxSeq);
+                    entry.SingleFileWorkingStore.SetSyncStateInt("next_sync_seq", maxSeq);
+                }
+
+                // Record updated header change counter & local stamp
+                entry.LastKnownCanonicalChangeCounter = NotebookFileStore.ReadSqliteFileChangeCounter(entry.CanonicalNotesPath);
+                SplitNotebookStore.WriteFileStamp(entry.CanonicalNotesPath, entry.WorkingStore.FilePath + ".stamp");
+            }
+            else if (!File.Exists(entry.CanonicalNotesPath))
+            {
+                // First-time creation of Notebook.notes
+                entry.WorkingStore.CopySnapshotToFile(entry.CanonicalNotesPath);
+                entry.LastKnownCanonicalChangeCounter = NotebookFileStore.ReadSqliteFileChangeCounter(entry.CanonicalNotesPath);
+                SplitNotebookStore.WriteFileStamp(entry.CanonicalNotesPath, entry.WorkingStore.FilePath + ".stamp");
+            }
+
+            // Record compacted byte offsets for every .log file so CleanupIdleMergedLogsInternal knows they're safe to delete
+            if (Directory.Exists(entry.SyncSidecarDir))
+            {
+                foreach (var kv in entry.PeerLogReadOffsets)
+                {
+                    entry.MasterCompactedLogOffsets[kv.Key] = kv.Value;
+                }
+                if (File.Exists(entry.OwnLogPath))
+                {
+                    try { entry.MasterCompactedLogOffsets[entry.OwnLogPath] = new FileInfo(entry.OwnLogPath).Length; } catch { }
+                }
+            }
+
+            lock (entry.SyncLock)
+            {
+                foreach (var p in toCompact)
+                {
+                    entry.PendingCompactionDeltas.Remove(p);
+                    entry.LoggedOpIds.Remove(p.OpId);
+                }
+                if (entry.PendingCompactionDeltas.Count == 0 && entry.RamBuffer.Count == 0)
+                {
+                    entry.DirtyForCanonicalFlush = false;
+                }
+                entry.LastCompactionUtc = DateTime.UtcNow;
+            }
+
             return true;
         }
         catch
@@ -1071,56 +1449,49 @@ public sealed class NotebookSyncEngine : IDisposable
         }
     }
 
-    private (int AppliedOps, bool HierarchyChanged, HashSet<string> ChangedPages) ApplyRemoteOpsInternal(
-        SyncedNotebookEntry entry,
-        string? onlySectionId = null)
+    // ==================== CLEANUP & AUTO-HEALING (SPEC §8) ====================
+
+    private void CleanupIdleMergedLogsInternal(SyncedNotebookEntry entry)
     {
-        int applied = 0;
-        bool hierarchyChanged = false;
-        var changedPages = new HashSet<string>(StringComparer.Ordinal);
+        if (!Directory.Exists(entry.SyncSidecarDir)) return;
+        DateTime now = DateTime.UtcNow;
 
-        if (!Directory.Exists(entry.DevicesDir))
-        {
-            return (0, false, changedPages);
-        }
-
-        var packets = new List<SyncOperationPacket>();
-
-        // 1. Read single-file per-device journals (devices/*.sync.gz)
         try
         {
-            foreach (string journalPath in Directory.GetFiles(entry.DevicesDir, "*.sync.gz"))
+            foreach (string logPath in Directory.GetFiles(entry.SyncSidecarDir, "*.log", SearchOption.TopDirectoryOnly))
             {
-                if (string.Equals(Path.GetFullPath(journalPath), Path.GetFullPath(entry.OwnJournalPath), StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
                 try
                 {
-                    var j = ReadDeviceJournal(journalPath);
-                    if (j != null && string.Equals(j.NotebookId, entry.NotebookId, StringComparison.Ordinal))
+                    var fi = new FileInfo(logPath);
+                    if (!fi.Exists) continue;
+                    bool isIdle = (now - fi.LastWriteTimeUtc) >= LogCleanupIdleAge;
+                    bool fullyMerged = entry.MasterCompactedLogOffsets.TryGetValue(logPath, out long mergedOff) &&
+                                       mergedOff >= fi.Length;
+
+                    if (isIdle && fullyMerged)
                     {
-                        packets.AddRange(j.Ops);
+                        TryDeleteFileWithRetry(logPath);
+                        entry.PeerLogReadOffsets.Remove(logPath);
+                        entry.MasterCompactedLogOffsets.Remove(logPath);
                     }
                 }
                 catch { }
             }
-        }
-        catch { }
 
-        // 2. Also read any legacy v0.30.0 per-op files (devices/<dev>/*.op.gz) if present
-        try
-        {
-            foreach (string subDir in Directory.GetDirectories(entry.DevicesDir))
+            // Also prune transient .Notebook.sync/assets/*.bin files already safely embedded in Notebook.notes & idle > 10 min
+            if (Directory.Exists(entry.AssetsDir) && !entry.WorkingStore.IsSplitFormat && File.Exists(entry.CanonicalNotesPath))
             {
-                foreach (string opPath in Directory.GetFiles(subDir, "*.op.gz"))
+                var canonicalStore = new NotebookFileStore(entry.CanonicalNotesPath, useWalMode: false);
+                foreach (string binPath in Directory.GetFiles(entry.AssetsDir, "*.bin", SearchOption.TopDirectoryOnly))
                 {
                     try
                     {
-                        var pkt = ReadLegacyOperationPacket(opPath);
-                        if (pkt != null && string.Equals(pkt.NotebookId, entry.NotebookId, StringComparison.Ordinal))
+                        var fi = new FileInfo(binPath);
+                        if ((now - fi.LastWriteTimeUtc) < LogCleanupIdleAge) continue;
+                        string assetId = Path.GetFileNameWithoutExtension(binPath);
+                        if (canonicalStore.HasEmbeddedPdf(assetId))
                         {
-                            packets.Add(pkt);
+                            TryDeleteFileWithRetry(binPath);
                         }
                     }
                     catch { }
@@ -1128,160 +1499,23 @@ public sealed class NotebookSyncEngine : IDisposable
             }
         }
         catch { }
+    }
 
-        // Sort deterministically by (TimestampUtcTicks, DeviceId, OpId)
-        packets.Sort((a, b) =>
+    private void RunPeriodicTombstonePruningInternal(SyncedNotebookEntry entry)
+    {
+        if (entry.WorkingStore.IsSplitFormat || !File.Exists(entry.CanonicalNotesPath)) return;
+        try
         {
-            int c = a.TimestampUtcTicks.CompareTo(b.TimestampUtcTicks);
-            if (c != 0) return c;
-            c = string.CompareOrdinal(a.DeviceId, b.DeviceId);
-            return c != 0 ? c : string.CompareOrdinal(a.OpId, b.OpId);
-        });
-
-        foreach (var packet in packets)
-        {
-            if (string.IsNullOrWhiteSpace(packet.OpId)) continue;
-            if (entry.WorkingStore.IsSyncOpApplied(packet.OpId)) continue;
-
-            if (packet.NotebookMeta != null)
+            var canonicalStore = new NotebookFileStore(entry.CanonicalNotesPath, useWalMode: false);
+            int pruned = canonicalStore.PruneOldTombstonesAndIncrementalVacuum(TimeSpan.FromDays(30), minTombstones: 1000, maxVacuumPages: 100);
+            if (pruned > 0)
             {
-                var nb = entry.WorkingStore.LoadNotebook();
-                if (!string.Equals(nb.Name, packet.NotebookMeta.Name, StringComparison.Ordinal) ||
-                    !string.Equals(nb.ColorHex, packet.NotebookMeta.ColorHex, StringComparison.Ordinal))
-                {
-                    nb.Name = packet.NotebookMeta.Name;
-                    nb.ColorHex = packet.NotebookMeta.ColorHex;
-                    entry.WorkingStore.SaveMetadata(nb);
-                    hierarchyChanged = true;
-                }
+                entry.LastKnownCanonicalChangeCounter = NotebookFileStore.ReadSqliteFileChangeCounter(entry.CanonicalNotesPath);
+                SplitNotebookStore.WriteFileStamp(entry.CanonicalNotesPath, entry.WorkingStore.FilePath + ".stamp");
+                entry.SingleFileWorkingStore?.PruneOldTombstonesAndIncrementalVacuum(TimeSpan.FromDays(30), minTombstones: 1000, maxVacuumPages: 100, force: true);
             }
-
-            foreach (var secOp in packet.SectionUpserts)
-            {
-                entry.WorkingStore.UpsertSection(new Section
-                {
-                    Id = secOp.Id,
-                    NotebookId = entry.NotebookId,
-                    Name = secOp.Name,
-                    ColorHex = secOp.ColorHex,
-                    CreatedAtUtc = secOp.CreatedAtUtc,
-                    SortOrder = secOp.SortOrder
-                });
-                hierarchyChanged = true;
-            }
-
-            foreach (var delSec in packet.DeletedSections)
-            {
-                entry.WorkingStore.DeleteSection(delSec.Id);
-                hierarchyChanged = true;
-            }
-
-            foreach (var pgOp in packet.PageUpserts)
-            {
-                try
-                {
-                    entry.WorkingStore.UpsertPageMetadata(new NotePage
-                    {
-                        Id = pgOp.Id,
-                        SectionId = pgOp.SectionId,
-                        Title = pgOp.Title,
-                        CreatedAtUtc = pgOp.CreatedAtUtc,
-                        UpdatedAtUtc = pgOp.UpdatedAtUtc,
-                        SortOrder = pgOp.SortOrder,
-                        IndentLevel = pgOp.IndentLevel
-                    });
-                    hierarchyChanged = true;
-                }
-                catch { }
-            }
-
-            foreach (var delPg in packet.DeletedPages)
-            {
-                entry.WorkingStore.DeletePage(delPg.Id);
-                lock (entry.SyncLock)
-                {
-                    entry.LastEmittedPageSnapshots.Remove(delPg.Id);
-                    entry.PageObjectVersions.Remove(delPg.Id);
-                }
-                hierarchyChanged = true;
-            }
-
-            bool deferredAnyDelta = false;
-            var splitStore = entry.WorkingStore as SplitNotebookStore;
-
-            foreach (var delta in packet.PageDeltas)
-            {
-                // During split-notebook startup (or for unhydrated cloud sections), defer page deltas
-                // targeting sections other than onlySectionId so untouched .bnsec files are NOT downloaded!
-                if (splitStore != null && !string.IsNullOrWhiteSpace(onlySectionId))
-                {
-                    string? deltaSecId = splitStore.GetSectionIdForPage(delta.PageId);
-                    if (!string.IsNullOrWhiteSpace(deltaSecId) &&
-                        !string.Equals(deltaSecId, onlySectionId, StringComparison.Ordinal) &&
-                        !splitStore.IsSectionHydratedLocally(deltaSecId))
-                    {
-                        deferredAnyDelta = true;
-                        continue;
-                    }
-                }
-
-                foreach (var (assetId, fileName) in delta.ReferencedAssets)
-                {
-                    if (!entry.WorkingStore.HasEmbeddedPdf(assetId, delta.PageId))
-                    {
-                        string assetFile = Path.Combine(entry.AssetsDir, $"{assetId}.bin");
-                        if (File.Exists(assetFile))
-                        {
-                            try
-                            {
-                                byte[] bytes = File.ReadAllBytes(assetFile);
-                                entry.WorkingStore.StoreEmbeddedAsset(assetId, fileName, bytes, delta.PageId);
-                            }
-                            catch { }
-                        }
-                    }
-                }
-
-                try
-                {
-                    var localDoc = entry.WorkingStore.LoadPageDocument(delta.PageId);
-                    bool docChanged;
-                    Dictionary<string, (long Ticks, string DeviceId, bool IsDeleted)> updatedVers;
-                    lock (entry.SyncLock)
-                    {
-                        var versions = GetOrLoadPageObjectVersions(entry, delta.PageId);
-                        (docChanged, updatedVers) = NotebookSyncMerger.ApplyPageDelta(localDoc, delta, packet.DeviceId, versions);
-                    }
-                    if (updatedVers.Count > 0)
-                    {
-                        entry.WorkingStore.SavePageObjectVersions(delta.PageId, updatedVers);
-                    }
-                    if (docChanged)
-                    {
-                        entry.WorkingStore.SavePageDocument(localDoc);
-                        lock (entry.SyncLock)
-                        {
-                            entry.LastEmittedPageSnapshots[delta.PageId] = NotebookSyncMerger.CloneDocument(localDoc);
-                        }
-                        changedPages.Add(delta.PageId);
-                    }
-                }
-                catch { }
-            }
-
-            if (!deferredAnyDelta)
-            {
-                entry.WorkingStore.MarkSyncOpApplied(packet.OpId);
-            }
-            lock (entry.SyncLock)
-            {
-                entry.DirtyForCanonicalFlush = true;
-                entry.LastActivityUtc = DateTime.UtcNow;
-            }
-            applied++;
         }
-
-        return (applied, hierarchyChanged, changedPages);
+        catch { }
     }
 
     private (int MergedCount, bool HierarchyChanged, HashSet<string> ChangedPages) MergeOneDriveConflictCopiesInternal(SyncedNotebookEntry entry)
@@ -1290,95 +1524,14 @@ public sealed class NotebookSyncEngine : IDisposable
         bool hierarchyChanged = false;
         var changedPages = new HashSet<string>(StringComparer.Ordinal);
 
-        string? dir = Path.GetDirectoryName(entry.CanonicalNotesPath);
-        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
-        {
-            return (0, false, changedPages);
-        }
-
         string canonicalFull = Path.GetFullPath(entry.CanonicalNotesPath);
+        string? dir = Path.GetDirectoryName(canonicalFull);
         string canonicalBase = Path.GetFileNameWithoutExtension(canonicalFull);
-
-        // For split-section notebooks, detect & auto-merge OneDrive section conflict copies (e.g. Mechanics-PC2.bnsec)
-        if (entry.WorkingStore is SplitNotebookStore splitStore)
-        {
-            try
-            {
-                var bnsecCandidates = Directory.GetFiles(dir, $"*{SplitNotebookStore.SectionFileExtension}", SearchOption.TopDirectoryOnly);
-                var sectionFiles = splitStore.GetAllSectionFiles();
-                foreach (string cand in bnsecCandidates)
-                {
-                    string fullCand = Path.GetFullPath(cand);
-                    string candBase = Path.GetFileNameWithoutExtension(fullCand);
-                    foreach (var (secId, secFileName) in sectionFiles)
-                    {
-                        string expectedBase = Path.GetFileNameWithoutExtension(secFileName);
-                        if (string.Equals(candBase, expectedBase, StringComparison.OrdinalIgnoreCase)) continue;
-                        if (!IsLikelyOneDriveConflictName(expectedBase, candBase)) continue;
-
-                        try
-                        {
-                            var (hierChanged, pagesChanged) = splitStore.MergeSectionConflictFile(secId, fullCand);
-                            hierarchyChanged |= hierChanged;
-                            foreach (var pid in pagesChanged)
-                            {
-                                changedPages.Add(pid);
-                                var doc = splitStore.LoadPageDocument(pid);
-                                long nowTicks = DateTime.UtcNow.Ticks;
-                                var delta = NotebookSyncMerger.ComputePageDelta(
-                                    previous: null,
-                                    current: doc,
-                                    timestampUtcTicks: nowTicks,
-                                    assetId => splitStore.GetEmbeddedAssetFileName(assetId, pid));
-                                foreach (string assetId in delta.ReferencedAssets.Keys)
-                                {
-                                    var bytes = splitStore.TryReadEmbeddedBytes(assetId, pid);
-                                    if (bytes is { Length: > 0 }) MirrorAssetToSyncFolder(entry, assetId, bytes);
-                                }
-                                var pkt = new SyncOperationPacket
-                                {
-                                    NotebookId = entry.NotebookId,
-                                    DeviceId = DeviceId,
-                                    TimestampUtcTicks = nowTicks,
-                                    PageDeltas = [delta]
-                                };
-                                lock (entry.SyncLock)
-                                {
-                                    entry.LastEmittedPageSnapshots[pid] = NotebookSyncMerger.CloneDocument(doc);
-                                    QueueOperationInternal(entry, pkt);
-                                }
-                            }
-                            if (pagesChanged.Count > 0 || hierChanged)
-                            {
-                                FlushOwnJournalUnderFlushLock(entry, isActive: true);
-                                lock (entry.SyncLock)
-                                {
-                                    entry.DirtyForCanonicalFlush = true;
-                                    entry.LastActivityUtc = DateTime.UtcNow;
-                                }
-                            }
-                            SqliteConnection.ClearAllPools();
-                            TryDeleteFileWithRetry(fullCand);
-                            merged++;
-                        }
-                        catch { }
-                        break;
-                    }
-                }
-            }
-            catch { }
-            return (merged, hierarchyChanged, changedPages);
-        }
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return (0, false, changedPages);
 
         string[] candidates;
-        try
-        {
-            candidates = Directory.GetFiles(dir, "*.notes", SearchOption.TopDirectoryOnly);
-        }
-        catch
-        {
-            return (0, false, changedPages);
-        }
+        try { candidates = Directory.GetFiles(dir, "*.notes", SearchOption.TopDirectoryOnly); }
+        catch { return (0, false, changedPages); }
 
         foreach (string candidate in candidates)
         {
@@ -1396,74 +1549,23 @@ public sealed class NotebookSyncEngine : IDisposable
                 var conflictStore = new NotebookFileStore(fullCandidate);
                 var (hierChanged, pagesChanged) = NotebookSyncMerger.MergeNotebookStores(entry.WorkingStore, conflictStore);
 
-                var mergedNb = entry.WorkingStore.LoadNotebook();
-                long nowTicks = DateTime.UtcNow.Ticks;
-                var packet = new SyncOperationPacket
+                // Merge into canonical Notebook.notes as well
+                if (!entry.WorkingStore.IsSplitFormat && File.Exists(canonicalFull))
                 {
-                    NotebookId = entry.NotebookId,
-                    DeviceId = DeviceId,
-                    TimestampUtcTicks = nowTicks
-                };
-
-                if (hierChanged)
-                {
-                    foreach (var sec in mergedNb.Sections)
-                    {
-                        packet.SectionUpserts.Add(new SyncSectionOp
-                        {
-                            Id = sec.Id,
-                            NotebookId = entry.NotebookId,
-                            Name = sec.Name,
-                            ColorHex = sec.ColorHex,
-                            CreatedAtUtc = sec.CreatedAtUtc,
-                            SortOrder = sec.SortOrder,
-                            UpdatedAtUtcTicks = nowTicks
-                        });
-                        foreach (var pg in sec.Pages)
-                        {
-                            packet.PageUpserts.Add(ToSyncPageOp(pg, nowTicks));
-                        }
-                    }
-                }
-
-                foreach (string pid in pagesChanged)
-                {
-                    var doc = entry.WorkingStore.LoadPageDocument(pid);
-                    var delta = NotebookSyncMerger.ComputePageDelta(
-                        previous: null,
-                        current: doc,
-                        timestampUtcTicks: nowTicks,
-                        assetId => entry.WorkingStore.GetEmbeddedAssetFileName(assetId));
-                    foreach (string assetId in delta.ReferencedAssets.Keys)
-                    {
-                        var bytes = entry.WorkingStore.TryReadEmbeddedBytes(assetId);
-                        if (bytes is { Length: > 0 })
-                        {
-                            MirrorAssetToSyncFolder(entry, assetId, bytes);
-                        }
-                    }
-                    packet.PageDeltas.Add(delta);
-                    lock (entry.SyncLock)
-                    {
-                        entry.LastEmittedPageSnapshots[pid] = NotebookSyncMerger.CloneDocument(doc);
-                    }
-                }
-
-                if (packet.SectionUpserts.Count > 0 || packet.PageUpserts.Count > 0 || packet.PageDeltas.Count > 0)
-                {
-                    lock (entry.SyncLock)
-                    {
-                        QueueOperationInternal(entry, packet);
-                    }
-                    FlushOwnJournalUnderFlushLock(entry, isActive: true);
+                    var canonicalStore = new NotebookFileStore(canonicalFull, useWalMode: false);
+                    NotebookSyncMerger.MergeNotebookStores(canonicalStore, conflictStore);
+                    entry.LastKnownCanonicalChangeCounter = NotebookFileStore.ReadSqliteFileChangeCounter(canonicalFull);
+                    SplitNotebookStore.WriteFileStamp(canonicalFull, entry.WorkingStore.FilePath + ".stamp");
                 }
 
                 hierarchyChanged |= hierChanged;
-                foreach (string pid in pagesChanged) changedPages.Add(pid);
-                lock (entry.SyncLock)
+                foreach (string pid in pagesChanged)
                 {
-                    entry.DirtyForCanonicalFlush = true;
-                    entry.LastActivityUtc = DateTime.UtcNow;
+                    changedPages.Add(pid);
+                    lock (entry.SyncLock)
+                    {
+                        entry.LastEmittedPageSnapshots[pid] = entry.WorkingStore.LoadPageDocument(pid);
+                    }
                 }
 
                 SqliteConnection.ClearAllPools();
@@ -1486,119 +1588,200 @@ public sealed class NotebookSyncEngine : IDisposable
         return next is '-' or ' ' or '(' or '_';
     }
 
-    private bool IsElectedLeaderInternal(SyncedNotebookEntry entry)
+    // ==================== MID-SESSION COMPACT & GRACEFUL SHUTDOWN (SPEC §7) ====================
+
+    /// <summary>
+    /// Mid-session flush: flushes pending RAM buffers and compacts Master notebooks directly into
+    /// <c>Notebook.notes</c> WITHOUT releasing the Master lock or ending the session.
+    /// </summary>
+    public void CompactAllNow()
     {
-        try
+        List<SyncedNotebookEntry> snapshot;
+        lock (_entriesLock) snapshot = _entries.Values.ToList();
+
+        foreach (var entry in snapshot)
         {
-            if (!Directory.Exists(entry.DevicesDir)) return true;
-
-            long cutoffTicks = (DateTime.UtcNow - ActiveDeviceWindow).Ticks;
-            var activeDevices = new List<string> { DeviceId };
-
-            foreach (string journalPath in Directory.GetFiles(entry.DevicesDir, "*.sync.gz"))
+            if (entry.IsReadOnlyNewerSchema) continue;
+            try
             {
-                try
+                lock (entry.FlushLock)
                 {
-                    var j = ReadDeviceJournal(journalPath);
-                    if (j != null &&
-                        j.IsActive &&
-                        j.LastModifiedUtcTicks >= cutoffTicks &&
-                        !string.IsNullOrWhiteSpace(j.DeviceId) &&
-                        !activeDevices.Contains(j.DeviceId, StringComparer.OrdinalIgnoreCase))
+                    UpdatePeerPresenceInternal(entry);
+                    FlushRamBufferUnderFlushLock(entry, forceImmediate: true);
+                    if (entry.Role == SyncNodeRole.Master || (entry.Role == SyncNodeRole.Candidate && !entry.HasOtherActivePeers))
                     {
-                        activeDevices.Add(j.DeviceId);
+                        CompactToCanonicalNotesUnderFlushLock(entry);
                     }
                 }
-                catch { }
             }
-
-            activeDevices.Sort(StringComparer.OrdinalIgnoreCase);
-            return string.Equals(activeDevices[0], DeviceId, StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
-            return true;
+            catch { }
         }
     }
 
-    private static bool TryFlushCanonicalUnderFlushLock(SyncedNotebookEntry entry)
+    public void FlushAllOnShutdown(bool forceFlushAll = false)
     {
-        DateTime flushStartActivity;
-        lock (entry.SyncLock)
-        {
-            flushStartActivity = entry.LastActivityUtc;
-        }
+        List<SyncedNotebookEntry> snapshot;
+        lock (_entriesLock) snapshot = _entries.Values.ToList();
 
-        try
+        foreach (var entry in snapshot)
         {
-            // Runs completely outside SyncLock against WAL-mode WorkingStore so UI edits never wait!
-            entry.WorkingStore.CopySnapshotToFile(entry.CanonicalNotesPath);
-            if (!entry.WorkingStore.IsSplitFormat)
+            if (entry.IsReadOnlyNewerSchema) continue;
+            try
             {
-                SplitNotebookStore.WriteFileStamp(entry.CanonicalNotesPath, entry.WorkingStore.FilePath + ".stamp");
-            }
-            lock (entry.SyncLock)
-            {
-                if (entry.LastActivityUtc == flushStartActivity)
+                lock (entry.FlushLock)
                 {
-                    entry.DirtyForCanonicalFlush = false;
+                    FlushSingleEntryOnShutdownLocked(entry, forceFlushCanonical: forceFlushAll);
                 }
             }
-            return true;
-        }
-        catch
-        {
-            return false;
+            catch { }
         }
     }
 
-    private static void PruneOldOwnJournalOpsInternal(SyncedNotebookEntry entry)
+    public void FlushAllJournalsNow()
     {
-        if (entry.OwnJournalOps.Count <= 30) return;
-        long cutoff = DateTime.UtcNow.AddHours(-24).Ticks;
-        int keepFrom = Math.Max(0, entry.OwnJournalOps.Count - 30);
-        var pruned = new List<SyncOperationPacket>(30);
-        for (int i = 0; i < entry.OwnJournalOps.Count; i++)
+        List<SyncedNotebookEntry> snapshot;
+        lock (_entriesLock) snapshot = _entries.Values.ToList();
+
+        foreach (var entry in snapshot)
         {
-            if (i >= keepFrom || entry.OwnJournalOps[i].TimestampUtcTicks >= cutoff)
+            if (entry.IsReadOnlyNewerSchema) continue;
+            lock (entry.FlushLock)
             {
-                pruned.Add(entry.OwnJournalOps[i]);
+                FlushRamBufferUnderFlushLock(entry, forceImmediate: true);
             }
         }
-        entry.OwnJournalOps.Clear();
-        entry.OwnJournalOps.AddRange(pruned);
     }
 
-    private static void MirrorAssetToSyncFolder(SyncedNotebookEntry entry, string assetId, byte[] bytes)
+    private void FlushSingleEntryOnShutdownLocked(SyncedNotebookEntry entry, bool forceFlushCanonical)
     {
-        string assetPath = Path.Combine(entry.AssetsDir, $"{assetId}.bin");
-        if (File.Exists(assetPath)) return;
+        // 1. Flush any pending 5-second RAM buffer
+        FlushRamBufferUnderFlushLock(entry, forceImmediate: true);
 
+        bool shouldCompact;
+        lock (entry.SyncLock)
+        {
+            shouldCompact = forceFlushCanonical || entry.DirtyForCanonicalFlush || entry.PendingCompactionDeltas.Count > 0;
+        }
+
+        // 2. If Master (or solo candidate with dirty edits): run one final compaction & delete master_<deviceID>.lock!
+        if (entry.Role == SyncNodeRole.Master || (entry.Role == SyncNodeRole.Candidate && !entry.HasOtherActivePeers))
+        {
+            if (shouldCompact)
+            {
+                CompactToCanonicalNotesUnderFlushLock(entry);
+            }
+            TryDeleteFileWithRetry(entry.OwnLockPath);
+            entry.Role = SyncNodeRole.Slave;
+
+            // Remove sidecar directory cleanly if empty (keeps OneDrive folder spotless in solo mode!)
+            TryDeleteDirectoryIfEmpty(entry.AssetsDir);
+            TryDeleteDirectoryIfEmpty(entry.SyncSidecarDir);
+        }
+        else if (entry.Role == SyncNodeRole.Candidate)
+        {
+            TryDeleteFileWithRetry(entry.OwnLockPath);
+            entry.Role = SyncNodeRole.Slave;
+        }
+    }
+
+    // ==================== WATCHERS & HELPERS ====================
+
+    private void StartWatchers(SyncedNotebookEntry entry)
+    {
         try
         {
-            Directory.CreateDirectory(entry.AssetsDir);
-            string tmpPath = Path.Combine(entry.AssetsDir, $".{assetId}.{Guid.NewGuid():N}.tmp");
-            File.WriteAllBytes(tmpPath, bytes);
-            File.Move(tmpPath, assetPath, overwrite: true);
+            if (Directory.Exists(entry.SyncSidecarDir))
+            {
+                var sidecarWatcher = new FileSystemWatcher(entry.SyncSidecarDir)
+                {
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                    IncludeSubdirectories = false,
+                    EnableRaisingEvents = true
+                };
+                void OnSidecarEvent(object? _, FileSystemEventArgs __)
+                {
+                    lock (entry.SyncLock) entry.NeedsPoll = true;
+                }
+                sidecarWatcher.Created += OnSidecarEvent;
+                sidecarWatcher.Changed += OnSidecarEvent;
+                sidecarWatcher.Deleted += OnSidecarEvent;
+                entry.SidecarWatcher = sidecarWatcher;
+            }
+
+            string? dir = Path.GetDirectoryName(entry.CanonicalNotesPath);
+            if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+            {
+                var canonWatcher = new FileSystemWatcher(dir, "*.notes")
+                {
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                    IncludeSubdirectories = false,
+                    EnableRaisingEvents = true
+                };
+                void OnCanonEvent(object? _, FileSystemEventArgs __)
+                {
+                    lock (entry.SyncLock) entry.NeedsPoll = true;
+                }
+                canonWatcher.Created += OnCanonEvent;
+                canonWatcher.Changed += OnCanonEvent;
+                canonWatcher.Renamed += OnCanonEvent;
+                entry.CanonicalWatcher = canonWatcher;
+            }
         }
         catch { }
     }
 
-    private static SyncDeviceJournal? ReadDeviceJournal(string path)
+    private static void EnsureHiddenSidecarDirectory(string sidecarDir)
     {
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var gz = new GZipStream(fs, CompressionMode.Decompress);
-        return JsonSerializer.Deserialize<SyncDeviceJournal>(gz, JsonOptions);
+        try
+        {
+            if (!Directory.Exists(sidecarDir))
+            {
+                Directory.CreateDirectory(sidecarDir);
+            }
+            var attrs = File.GetAttributes(sidecarDir);
+            if ((attrs & FileAttributes.Hidden) == 0)
+            {
+                File.SetAttributes(sidecarDir, attrs | FileAttributes.Hidden);
+            }
+        }
+        catch { }
     }
 
-    private static SyncOperationPacket? ReadLegacyOperationPacket(string path)
+    private static void MirrorAssetToSidecar(SyncedNotebookEntry entry, string assetId, byte[] bytes)
     {
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var gz = new GZipStream(fs, CompressionMode.Decompress);
-        return JsonSerializer.Deserialize<SyncOperationPacket>(gz, JsonOptions);
+        try
+        {
+            EnsureHiddenSidecarDirectory(entry.SyncSidecarDir);
+            Directory.CreateDirectory(entry.AssetsDir);
+            string assetPath = Path.Combine(entry.AssetsDir, $"{assetId}.bin");
+            if (File.Exists(assetPath)) return;
+
+            string tmp = Path.Combine(entry.AssetsDir, $".{assetId}.{Guid.NewGuid():N}.tmp");
+            File.WriteAllBytes(tmp, bytes);
+            File.Move(tmp, assetPath, overwrite: true);
+        }
+        catch { }
     }
 
-    private static SyncPageMetaOp ToSyncPageOp(NotePage page, long updatedTicks) => new()
+    private static byte[]? TryReadSidecarAsset(SyncedNotebookEntry entry, string assetId)
+    {
+        string path = Path.Combine(entry.AssetsDir, $"{assetId}.bin");
+        if (!File.Exists(path)) return null;
+        try { return File.ReadAllBytes(path); }
+        catch { return null; }
+    }
+
+    private Dictionary<string, (long Ticks, string DeviceId, bool IsDeleted)> GetOrLoadPageObjectVersions(SyncedNotebookEntry entry, string pageId)
+    {
+        if (!entry.PageObjectVersions.TryGetValue(pageId, out var map))
+        {
+            map = entry.WorkingStore.LoadPageObjectVersions(pageId);
+            entry.PageObjectVersions[pageId] = map;
+        }
+        return map;
+    }
+
+    private static SyncPageMetaOp ToSyncPageOp(NotePage page, long nowTicks, long rev, string deviceId) => new()
     {
         Id = page.Id,
         SectionId = page.SectionId,
@@ -1607,50 +1790,51 @@ public sealed class NotebookSyncEngine : IDisposable
         UpdatedAtUtc = page.UpdatedAtUtc,
         SortOrder = page.SortOrder,
         IndentLevel = page.IndentLevel,
-        UpdatedAtUtcTicks = updatedTicks
+        UpdatedAtUtcTicks = nowTicks,
+        RevisionCounter = rev,
+        DeviceId = deviceId
     };
 
-    private static void CopyFileWithRetry(string sourcePath, string destPath)
+    private bool TryGetEntry(string notebookId, out SyncedNotebookEntry entry)
     {
-        string? dir = Path.GetDirectoryName(destPath);
-        if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
-
-        int delayMs = 45;
-        for (int attempt = 0; attempt < 5; attempt++)
+        lock (_entriesLock)
         {
-            try
-            {
-                File.Copy(sourcePath, destPath, overwrite: true);
-                return;
-            }
-            catch (IOException) when (attempt < 4)
-            {
-                Thread.Sleep(delayMs);
-                delayMs *= 2;
-            }
+            return _entries.TryGetValue(notebookId, out entry!);
         }
+    }
+
+    private static void CopyFileWithRetry(string sourcePath, string destinationPath)
+    {
+        string? dir = Path.GetDirectoryName(destinationPath);
+        if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+        SyncDeltaLog.ExecuteWithBackoff(() => File.Copy(sourcePath, destinationPath, overwrite: true));
     }
 
     private static void TryDeleteFileWithRetry(string path)
     {
-        int delayMs = 60;
-        for (int attempt = 0; attempt < 4; attempt++)
+        try
         {
-            try
+            if (File.Exists(path))
             {
-                if (File.Exists(path)) File.Delete(path);
-                return;
-            }
-            catch (IOException) when (attempt < 3)
-            {
-                Thread.Sleep(delayMs);
-                delayMs *= 2;
-            }
-            catch
-            {
-                return;
+                SyncDeltaLog.ExecuteWithBackoff(() =>
+                {
+                    if (File.Exists(path)) File.Delete(path);
+                });
             }
         }
+        catch { }
+    }
+
+    private static void TryDeleteDirectoryIfEmpty(string dirPath)
+    {
+        try
+        {
+            if (Directory.Exists(dirPath) && !Directory.EnumerateFileSystemEntries(dirPath).Any())
+            {
+                Directory.Delete(dirPath, recursive: false);
+            }
+        }
+        catch { }
     }
 
     public void Dispose()

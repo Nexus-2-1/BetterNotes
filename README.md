@@ -12,8 +12,8 @@ Grab the latest version from **[Releases](https://github.com/Nexus-2-1/BetterNot
 
 | Version | Best for | Download |
 |---|---|---|
-| **Windows Installer** *(Recommended)* | Everyday use — adds Start Menu shortcut, `.notes` file association, and automatic in-place updates | [BetterNotes-v1.1.0-Setup.exe](https://github.com/Nexus-2-1/BetterNotes/releases/latest) |
-| **Portable** | USB drives or trying without installing — just double-click and run | [BetterNotes-v1.1.0-Portable.exe](https://github.com/Nexus-2-1/BetterNotes/releases/latest) |
+| **Windows Installer** *(Recommended)* | Everyday use — adds Start Menu shortcut, `.notes` file association, and automatic in-place updates | [BetterNotes-v1.2.0-Setup.exe](https://github.com/Nexus-2-1/BetterNotes/releases/latest) |
+| **Portable** | USB drives or trying without installing — just double-click and run | [BetterNotes-v1.2.0-Portable.exe](https://github.com/Nexus-2-1/BetterNotes/releases/latest) |
 
 > **Automatic Updates:** BetterNotes checks GitHub for new releases and asks before downloading, upgrading your installed copy seamlessly in place.
 
@@ -61,13 +61,12 @@ To compile the Windows installer, build `installer\BetterNotes.iss` with [Inno S
 
 ---
 
-## What's New in v1.1.0
+## What's New in v1.2.0
 
-- **Much Faster, Smoother Search** — Rebuilt search from the ground up across pages, sections, and entire notebooks. Searching PDFs, typed notes, and handwriting now runs smoothly in the background without freezing the app.
-- **Faster Startup & Smarter Cloud Sync** — BetterNotes now opens directly into your last-used notebook and page with a live loading screen, and supports split-section notebooks so cloud sync only uploads the section you edited.
-- **Better Touch & Pen Controls** — Long-press any page to open its menu or drag to reorder and indent it cleanly with touch, pen, or mouse.
-- **Upgraded Widgets** — Copy, cut, duplicate, delete, and paste To-Do Lists, Stopwatches, and Stopwatch Results anywhere on your pages, and click a paused stopwatch to edit its time directly.
-- **Improved OneNote Import & Stability** — Fixed page hierarchy and section imports when bringing in OneNote or `.notes` files, plus numerous reliability and crash fixes.
+- **All-New Single-File Cloud Sync** — Notebooks stay in one portable `.notes` file while syncing smoothly across devices via OneDrive — with minimal upload traffic, automatic conflict recovery, and zero cloud folder clutter.
+- **Multi-Device Live Sync** — Edit the same notebook or page on multiple PCs at once without losing strokes, notes, images, or To-Do list checkboxes.
+- **Safer Cloud & Version Handling** — BetterNotes warns you if a OneDrive notebook is set to cloud-only ("Files On-Demand") and safely opens newer-format notebooks in read-only mode so your data stays protected.
+- **Complete Exports** — Exporting a page, section, or notebook (`.notes`, PDF, or OneNote) now always includes all of your latest changes, even before they finish syncing.
 
 ---
 

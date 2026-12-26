@@ -54,6 +54,30 @@ public static class NotebookSyncMerger
         DiffList(previous?.Equations, current.Equations, e => e.Id, delta.UpsertedEquations, delta.DeletedEquationIds);
         DiffList(previous?.Links, current.Links, l => l.Id, delta.UpsertedLinks, delta.DeletedLinkIds);
         DiffList(previous?.TodoLists, current.TodoLists, t => t.Id, delta.UpsertedTodoLists, delta.DeletedTodoListIds);
+        foreach (var todo in delta.UpsertedTodoLists)
+        {
+            var prevTodo = previous?.TodoLists.FirstOrDefault(p => p.Id == todo.Id);
+            var prevItems = prevTodo?.Items.ToDictionary(i => i.Id, StringComparer.Ordinal)
+                            ?? new Dictionary<string, TodoListItem>(StringComparer.Ordinal);
+            var curIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in todo.Items)
+            {
+                curIds.Add(item.Id);
+                if (!prevItems.TryGetValue(item.Id, out var prevItem) ||
+                    prevItem.IsChecked != item.IsChecked ||
+                    !string.Equals(prevItem.Text, item.Text, StringComparison.Ordinal))
+                {
+                    delta.ModifiedTodoItemKeys.Add($"{todo.Id}:{item.Id}");
+                }
+            }
+            foreach (var prevId in prevItems.Keys)
+            {
+                if (!curIds.Contains(prevId))
+                {
+                    delta.DeletedTodoItemKeys.Add($"{todo.Id}:{prevId}");
+                }
+            }
+        }
         DiffList(previous?.Stopwatches, current.Stopwatches, w => w.Id, delta.UpsertedStopwatches, delta.DeletedStopwatchIds);
         DiffList(previous?.StopwatchResults, current.StopwatchResults, r => r.Id, delta.UpsertedStopwatchResults, delta.DeletedStopwatchResultIds);
         DiffList(previous?.PdfPlacements, current.PdfPlacements, p => p.Id, delta.UpsertedPdfPlacements, delta.DeletedPdfPlacementIds);
@@ -107,7 +131,7 @@ public static class NotebookSyncMerger
         Dictionary<string, (long Ticks, string DeviceId, bool IsDeleted)> versions)
     {
         var updated = new Dictionary<string, (long, string, bool)>(StringComparer.Ordinal);
-        long t = delta.TimestampUtcTicks;
+        long t = delta.RevisionCounter > 0 ? delta.RevisionCounter : delta.TimestampUtcTicks;
 
         void Stamp(string key, bool isDeleted)
         {
@@ -180,8 +204,24 @@ public static class NotebookSyncMerger
     }
 
     /// <summary>
-    /// Applies a remote object-level delta onto <paramref name="local"/> using deterministic LWW
-    /// <c>(TimestampUtcTicks, DeviceId)</c> versioning so concurrent edits to the same object always converge.
+    /// Overload that populates a caller-supplied <paramref name="updatedVersionsOut"/> dictionary.
+    /// </summary>
+    public static bool ApplyPageDelta(
+        PageDocument local,
+        SyncPageDocumentDelta delta,
+        string incomingDeviceId,
+        Dictionary<string, (long Ticks, string DeviceId, bool IsDeleted)> versions,
+        Dictionary<string, (long Ticks, string DeviceId, bool IsDeleted)> updatedVersionsOut)
+    {
+        var (changed, updated) = ApplyPageDelta(local, delta, incomingDeviceId, versions);
+        foreach (var kv in updated) updatedVersionsOut[kv.Key] = kv.Value;
+        return changed;
+    }
+
+    /// <summary>
+    /// Applies a remote object-level delta onto <paramref name="local"/> using deterministic Lamport
+    /// <c>(RevisionCounter, DeviceId)</c> versioning (falling back to UTC ticks for legacy v1 deltas)
+    /// so concurrent edits to the same object always converge regardless of clock skew.
     /// </summary>
     public static (bool Changed, Dictionary<string, (long Ticks, string DeviceId, bool IsDeleted)> UpdatedVersions) ApplyPageDelta(
         PageDocument local,
@@ -191,7 +231,7 @@ public static class NotebookSyncMerger
     {
         bool changed = false;
         var updatedVersions = new Dictionary<string, (long, string, bool)>(StringComparer.Ordinal);
-        long t = delta.TimestampUtcTicks;
+        long t = delta.RevisionCounter > 0 ? delta.RevisionCounter : delta.TimestampUtcTicks;
 
         bool TryWin(string key, bool isDeleted)
         {
@@ -231,7 +271,16 @@ public static class NotebookSyncMerger
         changed |= ApplyListDeltaLww(local.Images, "img", i => i.Id, delta.UpsertedImages, delta.DeletedImageIds, TryWin);
         changed |= ApplyListDeltaLww(local.Equations, "eq", e => e.Id, delta.UpsertedEquations, delta.DeletedEquationIds, TryWin);
         changed |= ApplyListDeltaLww(local.Links, "link", l => l.Id, delta.UpsertedLinks, delta.DeletedLinkIds, TryWin);
-        changed |= ApplyTodoListDeltaLww(local.TodoLists, delta.UpsertedTodoLists, delta.DeletedTodoListIds, t, incomingDeviceId, versions, updatedVersions);
+        changed |= ApplyTodoListDeltaLww(
+            local.TodoLists,
+            delta.UpsertedTodoLists,
+            delta.DeletedTodoListIds,
+            delta.ModifiedTodoItemKeys,
+            delta.DeletedTodoItemKeys,
+            t,
+            incomingDeviceId,
+            versions,
+            updatedVersions);
         changed |= ApplyListDeltaLww(local.Stopwatches, "sw", w => w.Id, delta.UpsertedStopwatches, delta.DeletedStopwatchIds, TryWin);
         changed |= ApplyListDeltaLww(local.StopwatchResults, "swres", r => r.Id, delta.UpsertedStopwatchResults, delta.DeletedStopwatchResultIds, TryWin);
         changed |= ApplyListDeltaLww(local.PdfPlacements, "pdf", p => p.Id, delta.UpsertedPdfPlacements, delta.DeletedPdfPlacementIds, TryWin);
@@ -386,12 +435,17 @@ public static class NotebookSyncMerger
         List<CanvasTodoList> target,
         List<CanvasTodoList> upserts,
         List<string> deletes,
+        List<string> modifiedTodoItemKeys,
+        List<string> deletedTodoItemKeys,
         long t,
         string incomingDeviceId,
         Dictionary<string, (long Ticks, string DeviceId, bool IsDeleted)> versions,
         Dictionary<string, (long Ticks, string DeviceId, bool IsDeleted)> updatedVersions)
     {
         bool changed = false;
+        bool hasExplicitItemDiffs = modifiedTodoItemKeys.Count > 0 || deletedTodoItemKeys.Count > 0;
+        var modItemSet = hasExplicitItemDiffs ? new HashSet<string>(modifiedTodoItemKeys, StringComparer.Ordinal) : null;
+        var delItemSet = hasExplicitItemDiffs ? new HashSet<string>(deletedTodoItemKeys, StringComparer.Ordinal) : null;
 
         bool TryWinKey(string key, bool isDeleted)
         {
@@ -473,6 +527,11 @@ public static class NotebookSyncMerger
                 }
                 else if (curItem.IsChecked != inItem.IsChecked || !string.Equals(curItem.Text, inItem.Text, StringComparison.Ordinal))
                 {
+                    // When explicit per-item diffs are present, only overwrite items that the remote device actually modified!
+                    if (modItemSet != null && !modItemSet.Contains($"{incoming.Id}:{inItem.Id}"))
+                    {
+                        continue;
+                    }
                     if (TryWinKey(itemKey, false))
                     {
                         curItem.Text = inItem.Text;
@@ -482,15 +541,17 @@ public static class NotebookSyncMerger
                 }
             }
 
-            // Items missing from incoming that are older than this incoming op were deleted on the remote device
+            // Items explicitly deleted on the remote device (or older items missing in legacy deltas)
             for (int i = existing.Items.Count - 1; i >= 0; i--)
             {
                 var curItem = existing.Items[i];
                 if (incomingItemIds.Contains(curItem.Id)) continue;
+                if (delItemSet != null && !delItemSet.Contains($"{incoming.Id}:{curItem.Id}")) continue;
                 string itemKey = $"todoitem:{incoming.Id}:{curItem.Id}";
-                if (versions.TryGetValue(itemKey, out var itemVer) && IsIncomingNewer(t, incomingDeviceId, itemVer))
+                if ((delItemSet != null && TryWinKey(itemKey, true)) ||
+                    (delItemSet == null && versions.TryGetValue(itemKey, out var itemVer) && IsIncomingNewer(t, incomingDeviceId, itemVer)))
                 {
-                    TryWinKey(itemKey, true);
+                    if (delItemSet == null) TryWinKey(itemKey, true);
                     existing.Items.RemoveAt(i);
                     changed = true;
                 }
