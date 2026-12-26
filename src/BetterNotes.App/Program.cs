@@ -133,20 +133,8 @@ public static class Program
             return 0;
         }
 
-        // Show native Win32-backed WPF SplashScreen IMMEDIATELY — before App.xaml parsing,
-        // SQLite startup, SkiaSharp init, or MainWindow construction.
-        SplashScreen? splash = null;
-        try
-        {
-            splash = new SplashScreen("Assets/SplashScreen.png");
-            splash.Show(autoClose: false, topMost: true);
-        }
-        catch
-        {
-            splash = null;
-        }
-
-        App.AttachStartupSplash(splash);
+        // Let App.OnStartup show StartupSplashWindow directly so there is never a duplicate static splash flash!
+        App.AttachStartupSplash(null);
 
         try
         {

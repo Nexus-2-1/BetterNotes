@@ -52,6 +52,7 @@ public interface INotebookStore
     int PruneUnreferencedEmbeddedPdfs(bool runVacuum = true);
 
     List<(string AssetId, string FileName, byte[] Bytes)> ReadAllEmbeddedAssets();
+    List<(string AssetId, string FileName)> ListEmbeddedAssetHeaders();
     string? GetEmbeddedAssetFileName(string assetId, string? hintPageId = null);
     void StoreEmbeddedAsset(string assetId, string fileName, byte[] bytes, string? hintPageId = null);
 

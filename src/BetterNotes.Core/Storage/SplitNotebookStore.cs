@@ -456,21 +456,27 @@ public sealed class SplitNotebookStore : INotebookStore
         if (_canonicalSectionsDir != null)
         {
             string canonicalSecPath = Path.Combine(_canonicalSectionsDir, sec.FileName);
+            string stampPath = workingSecPath + ".stamp";
             bool workingExisted = File.Exists(workingSecPath);
 
             if (!workingExisted && File.Exists(canonicalSecPath))
             {
                 // Copy ONLY this single section's .bnsec file into local WAL SyncCache
                 CopyFileWithRetry(canonicalSecPath, workingSecPath);
+                WriteFileStamp(canonicalSecPath, stampPath);
             }
 
             var secStore = new NotebookFileStore(workingSecPath, useWalMode: _useWalMode);
-            if (workingExisted && File.Exists(canonicalSecPath) && !Sync.NotebookSyncEngine.IsCloudPlaceholderFile(canonicalSecPath))
+            if (workingExisted &&
+                File.Exists(canonicalSecPath) &&
+                !Sync.NotebookSyncEngine.IsCloudPlaceholderFile(canonicalSecPath) &&
+                !FileStampMatches(canonicalSecPath, stampPath))
             {
                 try
                 {
                     var canonSecStore = new NotebookFileStore(canonicalSecPath);
                     Sync.NotebookSyncMerger.MergeNotebookStores(secStore, canonSecStore);
+                    WriteFileStamp(canonicalSecPath, stampPath);
                 }
                 catch { }
             }
@@ -1359,6 +1365,24 @@ public sealed class SplitNotebookStore : INotebookStore
         }
     }
 
+    public List<(string AssetId, string FileName)> ListEmbeddedAssetHeaders()
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var list = new List<(string, string)>();
+        lock (_lock)
+        {
+            foreach (var sec in _manifest.Sections)
+            {
+                var secStore = EnsureSectionStoreLocked(sec.Id);
+                foreach (var item in secStore.ListEmbeddedAssetHeaders())
+                {
+                    if (seen.Add(item.AssetId)) list.Add(item);
+                }
+            }
+        }
+        return list;
+    }
+
     public List<(string AssetId, string FileName, byte[] Bytes)> ReadAllEmbeddedAssets()
     {
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1555,6 +1579,8 @@ public sealed class SplitNotebookStore : INotebookStore
         {
             string destSecPath = Path.Combine(destDir, fileName);
             secStore.CopySnapshotToFile(destSecPath);
+            // Update local stamp so next startup skips redundant MergeNotebookStores!
+            WriteFileStamp(destSecPath, Path.Combine(_workingSectionsDir, fileName) + ".stamp");
             flushedIds.Add(secId);
         }
 
@@ -1579,6 +1605,30 @@ public sealed class SplitNotebookStore : INotebookStore
     }
 
     // ==================== INTERNALS ====================
+
+    internal static bool FileStampMatches(string canonicalPath, string stampPath)
+    {
+        try
+        {
+            if (!File.Exists(canonicalPath) || !File.Exists(stampPath)) return false;
+            var fi = new FileInfo(canonicalPath);
+            string expected = $"{fi.Length}|{fi.LastWriteTimeUtc.Ticks}";
+            string actual = File.ReadAllText(stampPath).Trim();
+            return string.Equals(expected, actual, StringComparison.Ordinal);
+        }
+        catch { return false; }
+    }
+
+    internal static void WriteFileStamp(string canonicalPath, string stampPath)
+    {
+        try
+        {
+            if (!File.Exists(canonicalPath)) return;
+            var fi = new FileInfo(canonicalPath);
+            File.WriteAllText(stampPath, $"{fi.Length}|{fi.LastWriteTimeUtc.Ticks}");
+        }
+        catch { }
+    }
 
     private void UpsertManifestPageLocked(string sectionId, NotePage page)
     {

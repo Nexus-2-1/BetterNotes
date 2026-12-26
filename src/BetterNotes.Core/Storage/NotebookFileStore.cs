@@ -1252,6 +1252,20 @@ public sealed class NotebookFileStore : INotebookStore
         }
     }
 
+    public List<(string AssetId, string FileName)> ListEmbeddedAssetHeaders()
+    {
+        var list = new List<(string, string)>();
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT AssetId, FileName FROM EmbeddedPdfs;";
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add((reader.GetString(0), reader.GetString(1)));
+        }
+        return list;
+    }
+
     public List<(string AssetId, string FileName, byte[] Bytes)> ReadAllEmbeddedAssets()
     {
         var list = new List<(string, string, byte[])>();

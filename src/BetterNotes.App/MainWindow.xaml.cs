@@ -606,154 +606,41 @@ public partial class MainWindow : Window
         {
             if (interactive)
             {
-                MessageBox.Show(
+                AppDialog.ShowInfo(
                     this,
-                    check.ErrorMessage ?? "Could not reach GitHub Releases.",
-                    "GitHub Updates",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
+                    "BetterNotes Updates",
+                    check.ErrorMessage ?? "Could not reach GitHub Releases.");
             }
             return;
         }
 
-        if (!check.HasAppUpdate && !check.HasModelUpdate)
+        if (!check.HasAppUpdate)
         {
             if (interactive)
             {
-                MessageBox.Show(
+                AppDialog.ShowInfo(
                     this,
-                    $"You are already up to date!\n\nInstalled: {GitHubUpdateService.GetCurrentVersionDisplay()}\nLatest GitHub Release: {check.LatestTag}",
                     "BetterNotes Updates",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
+                    $"You are already up to date!\n\nInstalled: {GitHubUpdateService.GetCurrentVersionDisplay()}\nLatest Release: {check.LatestTag}");
             }
             return;
         }
 
-        var parts = new List<string>();
-        if (check.HasAppUpdate && check.AppExeAsset != null)
+        var dlg = new BetterNotes.App.Dialogs.UpdateAvailableDialog(this, check);
+        if (dlg.ShowDialog() == true &&
+            dlg.ShouldInstallAndRestart &&
+            !string.IsNullOrWhiteSpace(dlg.DownloadedExePath))
         {
-            double mb = check.AppExeAsset.SizeBytes / (1024.0 * 1024.0);
-            parts.Add($"• New BetterNotes App: {check.LatestTag} ({check.AppExeAsset.Name}, {mb:0.1} MB)");
-        }
-        if (check.HasModelUpdate && check.ModelOnnxAsset != null)
-        {
-            double mb = check.ModelOnnxAsset.SizeBytes / (1024.0 * 1024.0);
-            parts.Add($"• New Handwriting AI Model: {check.ModelOnnxAsset.Name} ({mb:0.1} MB)" +
-                      (check.ModelVocabAsset != null ? " + vocab.json" : ""));
-        }
-
-        string notesPreview = string.IsNullOrWhiteSpace(check.ReleaseNotes)
-            ? string.Empty
-            : "\n\nRelease notes:\n" + (check.ReleaseNotes.Length > 360 ? check.ReleaseNotes[..357] + "..." : check.ReleaseNotes);
-
-        string prompt =
-            $"A new GitHub release ({check.LatestTag}) is available (installed: {GitHubUpdateService.GetCurrentVersionDisplay()}):\n\n" +
-            string.Join("\n", parts) +
-            notesPreview +
-            "\n\nWould you like to download it now?";
-
-        var answer = MessageBox.Show(
-            this,
-            prompt,
-            "Update Available — BetterNotes",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Question);
-
-        if (answer != MessageBoxResult.Yes) return;
-
-        string? downloadedExePath = null;
-        bool downloadedIsInstaller = false;
-        try
-        {
-            TxtSaveStatus.Text = "Downloading update from GitHub...";
-
-            if (GitHubUpdateService.EnableBeautifyHandwritingFeature &&
-                check.HasModelUpdate && check.ModelOnnxAsset != null)
+            EmergencyFlushOnExitOrCrash(isCrash: false);
+            if (dlg.DownloadedIsInstaller)
             {
-                string modelDir = GitHubUpdateService.GetDefaultModelDirectory();
-                string onnxDest = Path.Combine(modelDir, "handwriting_denoiser.onnx");
-                await GitHubUpdateService.DownloadFileAsync(check.ModelOnnxAsset, onnxDest);
-
-                if (check.ModelVocabAsset != null)
-                {
-                    string vocabDest = Path.Combine(modelDir, "vocab.json");
-                    await GitHubUpdateService.DownloadFileAsync(check.ModelVocabAsset, vocabDest);
-                }
-
-                _appSettings.BeautifyModelPath = onnxDest;
-                _appSettings.LastDownloadedModelReleaseTag = check.LatestTag;
-                _repository.SaveAppSettings(_appSettings);
-                OnnxHandwritingDenoiser.LoadModel(onnxDest);
+                GitHubUpdateService.LaunchInstallerUpgrade(dlg.DownloadedExePath);
             }
-
-            if (check.HasAppUpdate && check.AppExeAsset != null)
+            else
             {
-                downloadedIsInstaller = GitHubUpdateService.IsInstalledApp() &&
-                    check.SetupExeAsset != null &&
-                    string.Equals(check.AppExeAsset.Name, check.SetupExeAsset.Name, StringComparison.OrdinalIgnoreCase);
-
-                string exeDest = GitHubUpdateService.ResolveAppUpdateDownloadPath(check.AppExeAsset, downloadedIsInstaller);
-                downloadedExePath = await GitHubUpdateService.DownloadFileAsync(check.AppExeAsset, exeDest);
+                GitHubUpdateService.LaunchDownloadedExecutable(dlg.DownloadedExePath);
             }
-
-            TxtSaveStatus.Text = "Saved";
-            _settingsView?.RebuildDeferred();
-
-            if (!string.IsNullOrWhiteSpace(downloadedExePath))
-            {
-                if (downloadedIsInstaller)
-                {
-                    var installRes = MessageBox.Show(
-                        this,
-                        $"Downloaded BetterNotes {check.LatestTag} installer.\n\nInstall the update now? BetterNotes will close, update automatically, and relaunch.",
-                        "Install Update",
-                        MessageBoxButton.YesNo,
-                        MessageBoxImage.Information);
-
-                    if (installRes == MessageBoxResult.Yes)
-                    {
-                        EmergencyFlushOnExitOrCrash(isCrash: false);
-                        GitHubUpdateService.LaunchInstallerUpgrade(downloadedExePath);
-                        Close();
-                    }
-                }
-                else
-                {
-                    var launchRes = MessageBox.Show(
-                        this,
-                        $"Downloaded update to:\n{downloadedExePath}\n\nLaunch the new version now and close this window?",
-                        "Update Downloaded",
-                        MessageBoxButton.YesNo,
-                        MessageBoxImage.Information);
-
-                    if (launchRes == MessageBoxResult.Yes)
-                    {
-                        EmergencyFlushOnExitOrCrash(isCrash: false);
-                        GitHubUpdateService.LaunchDownloadedExecutable(downloadedExePath);
-                        Close();
-                    }
-                }
-            }
-            else if (check.HasModelUpdate)
-            {
-                MessageBox.Show(
-                    this,
-                    $"Downloaded and hot-loaded the new Handwriting AI model ({check.LatestTag})!",
-                    "Model Updated",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-            }
-        }
-        catch (Exception ex)
-        {
-            TxtSaveStatus.Text = "Saved";
-            MessageBox.Show(
-                this,
-                $"Download failed: {ex.Message}",
-                "Update Error",
-                MessageBoxButton.OK,
-                MessageBoxImage.Error);
+            Close();
         }
     }
 
@@ -1951,7 +1838,8 @@ public partial class MainWindow : Window
                     priorityNotebookId: priorityNbId,
                     progressCallback: (frac, msg) => reportProgress?.Invoke(frac * 0.85, msg),
                     prioritySectionId: prioritySecId,
-                    onlyPriorityNotebook: true);
+                    onlyPriorityNotebook: true,
+                    deferRemoteSync: true);
                 deferredNotebooks = deferredLinks;
                 return list;
             });
@@ -1995,6 +1883,11 @@ public partial class MainWindow : Window
         if (initialNotebooks.Count == 0)
         {
             TxtSaveStatus.Text = "Saved";
+        }
+        else
+        {
+            // Replay any remote OneDrive/.sync updates cleanly AFTER the window & last page are already open!
+            _ = Dispatcher.BeginInvoke(() => _ = PollMultiUserSyncAsync(), DispatcherPriority.ContextIdle);
         }
     }
 
@@ -4139,9 +4032,10 @@ public partial class MainWindow : Window
         {
             if (Dispatcher.CheckAccess())
             {
-                if (_currentPage != null)
+                bool anyRunningSw = _widgetsLayer?.FlushRunningStopwatchesToModels() == true;
+                if (_currentPage != null && (_hasUnsavedChanges || anyRunningSw))
                 {
-                    _hasUnsavedChanges = true;
+                    if (anyRunningSw) _hasUnsavedChanges = true;
                     SaveCurrentPageNow(commitTextEdit: !isCrash);
                 }
             }
@@ -6722,6 +6616,8 @@ public partial class MainWindow : Window
 
     private void Window_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        // Hide the window immediately so closing feels instant while any dirty flush/cleanup finishes cleanly
+        try { Hide(); } catch { }
         App.ExternalNotesFileReceived -= OnExternalNotesFileReceived;
         _autoSaveTimer?.Stop();
         _searchDebounceTimer?.Stop();

@@ -575,17 +575,20 @@ public sealed class CanvasWidgetsLayer : Canvas
         };
     }
 
-    public void FlushRunningStopwatchesToModels()
+    public bool FlushRunningStopwatchesToModels()
     {
+        bool anyRunning = false;
         foreach (var st in _stopwatchCards.Values)
         {
             if (st.IsRunning)
             {
+                anyRunning = true;
                 st.Model.ElapsedMs = st.CurrentElapsedMs;
                 st.BaseElapsedMs = st.Model.ElapsedMs;
                 st.RunStartTimestamp = Stopwatch.GetTimestamp();
             }
         }
+        return anyRunning;
     }
 
     public void AddTodoListAtViewportCenter()

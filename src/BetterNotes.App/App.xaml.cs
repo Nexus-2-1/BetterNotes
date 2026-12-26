@@ -125,7 +125,6 @@ public partial class App : Application
             });
 
             liveSplash.SetProgress(1.0, "Ready");
-            await Task.Delay(70);
 
             ShutdownMode = ShutdownMode.OnMainWindowClose;
             mainWindow.Show();

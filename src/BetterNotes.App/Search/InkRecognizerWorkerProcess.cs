@@ -475,7 +475,7 @@ internal static class InkRecognizerWorkerProcess
                 {
                     _proc.StandardInput.WriteLine("{\"Cmd\":\"exit\",\"Ox\":0,\"Oy\":0}");
                     _proc.StandardInput.Flush();
-                    _proc.WaitForExit(300);
+                    _proc.WaitForExit(60);
                 }
             }
             catch { }

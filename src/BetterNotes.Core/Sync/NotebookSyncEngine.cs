@@ -265,7 +265,8 @@ public sealed class NotebookSyncEngine : IDisposable
         string canonicalNotesPath,
         out Notebook loadedNotebook,
         string? knownNotebookId = null,
-        string? prioritySectionId = null)
+        string? prioritySectionId = null,
+        bool deferRemoteSync = false)
     {
         string fullCanonical = Path.GetFullPath(canonicalNotesPath);
         string notebookDir = Path.GetDirectoryName(fullCanonical) ?? SyncCacheDirectory;
@@ -322,21 +323,27 @@ public sealed class NotebookSyncEngine : IDisposable
         else
         {
             string workingPath = GetWorkingCachePath(notebookId);
+            string stampPath = workingPath + ".stamp";
             bool workingExisted = File.Exists(workingPath);
             if (!workingExisted && File.Exists(fullCanonical))
             {
                 CopyFileWithRetry(fullCanonical, workingPath);
+                SplitNotebookStore.WriteFileStamp(fullCanonical, stampPath);
             }
 
             // Local working cache uses WAL mode so background canonical backups (BackupDatabase)
             // never block UI page additions, saves, or page switches with SQLITE_BUSY!
             var singleStore = new NotebookFileStore(workingPath, useWalMode: true);
-            if (workingExisted && File.Exists(fullCanonical) && !canonicalIsCloudPlaceholder)
+            if (workingExisted &&
+                File.Exists(fullCanonical) &&
+                !canonicalIsCloudPlaceholder &&
+                !SplitNotebookStore.FileStampMatches(fullCanonical, stampPath))
             {
                 try
                 {
                     var canonicalStore = new NotebookFileStore(fullCanonical);
                     NotebookSyncMerger.MergeNotebookStores(singleStore, canonicalStore);
+                    SplitNotebookStore.WriteFileStamp(fullCanonical, stampPath);
                 }
                 catch { }
             }
@@ -403,12 +410,13 @@ public sealed class NotebookSyncEngine : IDisposable
             }
         }
 
-        // 1. Auto-merge any existing OneDrive conflict copies (e.g. MyNotebook-PC2.notes or Mechanics-PC2.bnsec)
-        MergeOneDriveConflictCopiesInternal(entry);
-
-        // 2. Replay unapplied remote ops from devices/*.sync.gz (on split startup, only apply page deltas
-        //    for the priority section so untouched sections stay un-downloaded until opened!)
-        ApplyRemoteOpsInternal(entry, startupOnlySectionId);
+        // 1 & 2. When deferRemoteSync is true (startup fast-path), skip blocking conflict scans & remote journal replay
+        //        so the last-opened page renders immediately; the post-open background sync poll replays them seamlessly!
+        if (!deferRemoteSync)
+        {
+            MergeOneDriveConflictCopiesInternal(entry);
+            ApplyRemoteOpsInternal(entry, startupOnlySectionId);
+        }
 
         // 3. Per-page baseline snapshots are seeded lazily on demand (when a page is loaded or saved)
         //    so mounting large notebooks never deserializes hundreds of untouched pages.
@@ -830,7 +838,7 @@ public sealed class NotebookSyncEngine : IDisposable
     /// Flushes all pending journals and writes every dirty notebook to its canonical <c>.notes</c> file immediately.
     /// Called on normal close, crash handlers, and ProcessExit so 0% work is ever lost.
     /// </summary>
-    public void FlushAllOnShutdown(bool forceFlushAll = true)
+    public void FlushAllOnShutdown(bool forceFlushAll = false)
     {
         List<SyncedNotebookEntry> snapshot;
         lock (_entriesLock)
@@ -848,7 +856,7 @@ public sealed class NotebookSyncEngine : IDisposable
                     bool flushCanonical;
                     lock (entry.SyncLock)
                     {
-                        writeJournal = entry.JournalDirty || File.Exists(entry.OwnJournalPath);
+                        writeJournal = entry.JournalDirty;
                         flushCanonical = entry.DirtyForCanonicalFlush || forceFlushAll;
                     }
                     if (writeJournal)
@@ -1525,6 +1533,10 @@ public sealed class NotebookSyncEngine : IDisposable
         {
             // Runs completely outside SyncLock against WAL-mode WorkingStore so UI edits never wait!
             entry.WorkingStore.CopySnapshotToFile(entry.CanonicalNotesPath);
+            if (!entry.WorkingStore.IsSplitFormat)
+            {
+                SplitNotebookStore.WriteFileStamp(entry.CanonicalNotesPath, entry.WorkingStore.FilePath + ".stamp");
+            }
             lock (entry.SyncLock)
             {
                 if (entry.LastActivityUtc == flushStartActivity)
@@ -1645,7 +1657,7 @@ public sealed class NotebookSyncEngine : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        FlushAllOnShutdown(forceFlushAll: true);
+        FlushAllOnShutdown(forceFlushAll: false);
         lock (_entriesLock)
         {
             foreach (var entry in _entries.Values)

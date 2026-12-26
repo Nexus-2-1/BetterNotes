@@ -265,6 +265,7 @@ public static class GitHubUpdateService
     public static async Task<string> DownloadFileAsync(
         ReleaseAssetInfo asset,
         string destinationPath,
+        IProgress<(long BytesRead, long TotalBytes)>? progress = null,
         CancellationToken ct = default)
     {
         string? dir = Path.GetDirectoryName(destinationPath);
@@ -274,12 +275,42 @@ public static class GitHubUpdateService
         }
 
         string tempPath = destinationPath + ".download.tmp";
-        using (var resp = await Http.GetAsync(asset.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
+        try
         {
+            using var resp = await Http.GetAsync(asset.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             resp.EnsureSuccessStatusCode();
+
+            long totalBytes = resp.Content.Headers.ContentLength ?? asset.SizeBytes;
+            progress?.Report((0, totalBytes));
+
             await using var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             await using var dst = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
-            await src.CopyToAsync(dst, ct).ConfigureAwait(false);
+
+            byte[] buffer = new byte[81920];
+            long totalRead = 0;
+            long lastReportTick = Environment.TickCount64;
+
+            int read;
+            while ((read = await src.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+            {
+                await dst.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                totalRead += read;
+
+                long now = Environment.TickCount64;
+                if (now - lastReportTick >= 40)
+                {
+                    lastReportTick = now;
+                    progress?.Report((totalRead, totalBytes > 0 ? totalBytes : totalRead));
+                }
+            }
+
+            await dst.FlushAsync(ct).ConfigureAwait(false);
+            progress?.Report((totalRead, totalBytes > 0 ? totalBytes : totalRead));
+        }
+        catch
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            throw;
         }
 
         if (File.Exists(destinationPath))

@@ -279,11 +279,16 @@ public static class NotebookSyncMerger
         bool hierarchyChanged = false;
         var changedPageIds = new HashSet<string>(StringComparer.Ordinal);
 
-        foreach (var (assetId, fileName, bytes) in sourceStore.ReadAllEmbeddedAssets())
+        // Only read bytes for embedded PDFs/images that targetStore does NOT already have (avoids loading 200+ MB into RAM!)
+        foreach (var (assetId, fileName) in sourceStore.ListEmbeddedAssetHeaders())
         {
             if (!targetStore.HasEmbeddedPdf(assetId))
             {
-                targetStore.StoreEmbeddedAsset(assetId, fileName, bytes);
+                var bytes = sourceStore.TryReadEmbeddedBytes(assetId);
+                if (bytes is { Length: > 0 })
+                {
+                    targetStore.StoreEmbeddedAsset(assetId, fileName, bytes);
+                }
             }
         }
 
@@ -312,9 +317,9 @@ public static class NotebookSyncMerger
 
             foreach (var srcPage in srcSec.Pages)
             {
-                var srcDoc = sourceStore.LoadPageDocument(srcPage.Id);
                 if (!targetPagesById.TryGetValue(srcPage.Id, out var existingPage))
                 {
+                    var srcDoc = sourceStore.LoadPageDocument(srcPage.Id);
                     var clonedPage = new NotePage
                     {
                         Id = srcPage.Id,
@@ -332,6 +337,13 @@ public static class NotebookSyncMerger
                 }
                 else
                 {
+                    // Skip decompressing & diffing completely identical pages!
+                    if (srcPage.UpdatedAtUtc == existingPage.UpdatedAtUtc &&
+                        string.Equals(existingPage.Title, srcPage.Title, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
                     if (srcPage.UpdatedAtUtc > existingPage.UpdatedAtUtc &&
                         !string.Equals(existingPage.Title, srcPage.Title, StringComparison.Ordinal))
                     {
@@ -339,6 +351,7 @@ public static class NotebookSyncMerger
                         hierarchyChanged = true;
                     }
 
+                    var srcDoc = sourceStore.LoadPageDocument(srcPage.Id);
                     var targetDoc = targetStore.LoadPageDocument(existingPage.Id);
                     if (MergeFullPageDocuments(targetDoc, srcDoc, existingPage.UpdatedAtUtc, srcPage.UpdatedAtUtc))
                     {

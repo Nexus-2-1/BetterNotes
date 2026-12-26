@@ -325,7 +325,8 @@ public sealed class NotebookRepository
         string? priorityNotebookId = null,
         Action<double, string>? progressCallback = null,
         string? prioritySectionId = null,
-        bool onlyPriorityNotebook = false)
+        bool onlyPriorityNotebook = false,
+        bool deferRemoteSync = false)
     {
         deferredCloudLinks = [];
 
@@ -439,7 +440,8 @@ public sealed class NotebookRepository
                             filePath,
                             out nb,
                             knownNotebookId: linkId,
-                            prioritySectionId: targetSecForThisNb);
+                            prioritySectionId: targetSecForThisNb,
+                            deferRemoteSync: deferRemoteSync);
                     }
                 }
                 else
@@ -593,7 +595,8 @@ public sealed class NotebookRepository
         string? priorityNotebookId = null,
         Action<double, string>? progressCallback = null,
         string? prioritySectionId = null,
-        bool onlyPriorityNotebook = false)
+        bool onlyPriorityNotebook = false,
+        bool deferRemoteSync = false)
     {
         var existing = LoadHierarchy(
             deferCloudPlaceholders,
@@ -601,7 +604,8 @@ public sealed class NotebookRepository
             priorityNotebookId,
             progressCallback,
             prioritySectionId,
-            onlyPriorityNotebook);
+            onlyPriorityNotebook,
+            deferRemoteSync);
         if (existing.Count > 0 || deferredCloudLinks.Count > 0)
         {
             return existing;
@@ -1446,7 +1450,7 @@ public sealed class NotebookRepository
 
     public void FlushAllNotebooksToCanonicalFiles()
     {
-        _syncEngine?.FlushAllOnShutdown(forceFlushAll: true);
+        _syncEngine?.FlushAllOnShutdown(forceFlushAll: false);
     }
 
     public void ShutdownSync()
