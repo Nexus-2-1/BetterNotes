@@ -1317,6 +1317,13 @@ public sealed class NotebookFileStore : INotebookStore
                             referencedAssets.Add(img.EmbeddedAssetId);
                         }
                     }
+                    foreach (var media in doc.MediaItems)
+                    {
+                        if (!string.IsNullOrWhiteSpace(media.EmbeddedAssetId))
+                        {
+                            referencedAssets.Add(media.EmbeddedAssetId);
+                        }
+                    }
                 }
             }
         }

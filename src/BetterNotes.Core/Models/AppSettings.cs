@@ -27,6 +27,7 @@ public enum SectionsPanePosition
 public sealed class AppSettings
 {
     public string ThemeId { get; set; } = "onenote-dark";
+    public string LanguageCode { get; set; } = "en";
     public NavigationLayoutMode LayoutMode { get; set; } = NavigationLayoutMode.LeftVertical;
     public PagesPanePosition PagesPosition { get; set; } = PagesPanePosition.Left;
     public SectionsPanePosition SectionsPosition { get; set; } = SectionsPanePosition.Left;
@@ -34,6 +35,8 @@ public sealed class AppSettings
     public double NotebooksPaneWidth { get; set; } = 205.0;
     public double PagesPaneWidth { get; set; } = 215.0;
     public PaperBackground DefaultBackground { get; set; } = PaperBackground.Blank;
+    public PageLayoutMode DefaultPageLayout { get; set; } = PageLayoutMode.Infinite;
+    public List<SavedStamp> SavedStamps { get; set; } = [];
     public double DefaultBackgroundSpacing { get; set; } = 28.0;
     public uint DefaultBackgroundLineColorArgb { get; set; } = 0xFF93C5FDu;
     public uint DefaultPagePaperColorArgb { get; set; } = 0xFFFFFFFFu;
@@ -42,6 +45,8 @@ public sealed class AppSettings
     public bool EnableScratchOutGesture { get; set; } = true;
     public bool EnableHoldToShape { get; set; } = true;
     public bool LockPanToSingleAxis { get; set; } = true;
+    public bool SelectAllLayers { get; set; } = false;
+    public bool EraseAllLayers { get; set; } = false;
     public uint LaserColorArgb { get; set; } = 0xFFEF4444u;
     public bool LaserHoldAfterLift { get; set; }
     public double DefaultTodoWidth { get; set; } = 280.0;

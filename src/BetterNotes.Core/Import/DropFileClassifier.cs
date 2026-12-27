@@ -6,7 +6,9 @@ public enum DroppedFileKind
     Pdf = 1,
     Image = 2,
     OneNote = 3,
-    BetterNotes = 4
+    BetterNotes = 4,
+    Video = 5,
+    Audio = 6
 }
 
 /// <summary>
@@ -17,6 +19,16 @@ public static class DropFileClassifier
     private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".ico"
+    };
+
+    private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp4", ".wmv", ".mov", ".avi", ".mkv", ".webm", ".m4v"
+    };
+
+    private static readonly HashSet<string> AudioExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp3", ".wav", ".m4a", ".wma", ".aac", ".ogg", ".flac"
     };
 
     public static DroppedFileKind Classify(string? filePath)
@@ -40,6 +52,16 @@ public static class DropFileClassifier
         if (ImageExtensions.Contains(ext))
         {
             return DroppedFileKind.Image;
+        }
+
+        if (VideoExtensions.Contains(ext))
+        {
+            return DroppedFileKind.Video;
+        }
+
+        if (AudioExtensions.Contains(ext))
+        {
+            return DroppedFileKind.Audio;
         }
 
         if (ext.Equals(".one", StringComparison.OrdinalIgnoreCase) ||

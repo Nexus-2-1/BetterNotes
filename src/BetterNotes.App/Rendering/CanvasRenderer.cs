@@ -60,6 +60,13 @@ public sealed class CanvasRenderer
     public int LastRenderedPdfPages { get; private set; }
     public int LastRenderedStrokes { get; private set; }
 
+    public readonly record struct InsertSpaceOverlay(
+        double WorldY,
+        bool IsDragging,
+        double DeltaY,
+        bool WillSplitPdf,
+        bool SnappedBetweenPdfPages);
+
     public void Render(
         SKCanvas canvas,
         int pixelWidth,
@@ -81,10 +88,24 @@ public sealed class CanvasRenderer
         IReadOnlyList<WorldRect>? activePdfSearchRectsWorld = null,
         bool deferNewPdfRasters = false,
         WorldRect? clipWorldOverride = null,
-        bool isNavigating = false)
+        bool isNavigating = false,
+        InsertSpaceOverlay? insertSpaceOverlay = null,
+        (SavedStamp Stamp, double WorldX, double WorldY)? stampGhost = null)
     {
         uint paperArgb = document.PagePaperColorArgb == 0 ? 0xFFFFFFFFu : document.PagePaperColorArgb;
-        canvas.Clear(new SKColor(paperArgb));
+        bool isA4Layout = document.PageLayout != PageLayoutMode.Infinite;
+        if (isA4Layout)
+        {
+            byte pr = (byte)((paperArgb >> 16) & 0xFF);
+            byte pg = (byte)((paperArgb >> 8) & 0xFF);
+            byte pb = (byte)(paperArgb & 0xFF);
+            bool isDarkPaper = (0.299 * pr + 0.587 * pg + 0.114 * pb) < 128.0;
+            canvas.Clear(isDarkPaper ? new SKColor(0x0F, 0x14, 0x1E) : new SKColor(0xDD, 0xE3, 0xEC));
+        }
+        else
+        {
+            canvas.Clear(new SKColor(paperArgb));
+        }
         if (pixelWidth <= 0 || pixelHeight <= 0)
         {
             return;
@@ -98,64 +119,85 @@ public sealed class CanvasRenderer
         // Map WPF DIPs -> physical pixels
         canvas.Scale(dpiScale, dpiScale);
 
-        // 1. Background pattern (per-page rule lines / grid lines / dot grid / blank + custom size & color)
-        DrawBackgroundPattern(canvas, document, camera, logicalWidth, logicalHeight);
+        // 1. Background pattern (in Infinite mode covers the whole canvas; in A4 mode drawn strictly inside each A4 sheet)
+        if (!isA4Layout)
+        {
+            DrawBackgroundPattern(canvas, document, camera, logicalWidth, logicalHeight);
+        }
 
         // Apply world-to-screen camera transform
         canvas.Save();
         canvas.Translate((float)camera.PanX, (float)camera.PanY);
         canvas.Scale((float)camera.Zoom, (float)camera.Zoom);
 
-        // 2. Virtualized PDF pages
-        LastRenderedPdfPages = DrawPdfPlacements(canvas, document, camera, visibleWorld, pdfProvider, dpiScale, deferNewPdfRasters, isNavigating);
-
-        // 2a. Embedded Images (drawn beneath ink so users can draw & highlight directly over photos!)
-        DrawImages(canvas, document, visibleWorld, isNavigating);
-
-        // 2b. PDF search highlights & PDF text selection overlay
-        DrawPdfTextOverlays(
-            canvas,
-            visibleWorld,
-            camera.Zoom,
-            pdfSearchHighlightRectsWorld,
-            activePdfSearchRectsWorld,
-            pdfTextSelectionRectsWorld);
-
-        // 3. Highlighter strokes (same-color markers grouped in a tightly-bounded Multiply layer so overlaps never darken!)
-        int renderedStrokes = DrawHighlighterStrokes(
-            canvas,
-            document.Strokes,
-            visibleWorld,
-            activeStroke is { Tool: InkToolKind.Highlighter } ? activeStroke : null,
-            selectedStrokeIds,
-            camera.Zoom);
-
-        // 4. Pen strokes
-        for (int i = 0; i < document.Strokes.Count; i++)
+        // 1b. A4 paper frames (placed strictly below any inserted PDFs, with background pattern clipped inside each frame)
+        if (isA4Layout)
         {
-            var s = document.Strokes[i];
-            if (s.Tool != InkToolKind.Pen) continue;
-            if (!s.Bounds.Intersects(visibleWorld)) continue;
-            if (selectedStrokeIds.Contains(s.Id))
-            {
-                DrawSelectedStrokeHalo(canvas, s, camera.Zoom);
-            }
-            DrawStroke(canvas, s);
-            renderedStrokes++;
+            DrawA4Sheets(canvas, document, camera, visibleWorld, paperArgb, isNavigating);
         }
 
-        if (activeStroke is { Tool: InkToolKind.Pen })
+        int DrawWorldContentPass(WorldRect passVisible)
         {
-            DrawStroke(canvas, activeStroke);
-            renderedStrokes++;
+            var (drawnStrokes, drawnPdfPages) = DrawDocumentLayeredContent(
+                canvas,
+                document,
+                passVisible,
+                activeStroke,
+                editingTextNoteId,
+                selectedStrokeIds,
+                selectedTextNoteIds,
+                camera.Zoom,
+                isNavigating,
+                camera,
+                pdfProvider,
+                dpiScale,
+                deferNewPdfRasters);
+
+            LastRenderedPdfPages = drawnPdfPages;
+
+            DrawPdfTextOverlays(
+                canvas,
+                passVisible,
+                camera.Zoom,
+                pdfSearchHighlightRectsWorld,
+                activePdfSearchRectsWorld,
+                pdfTextSelectionRectsWorld);
+
+            return drawnStrokes;
         }
 
-        LastRenderedStrokes = renderedStrokes;
+        // Fast 120 FPS live preview while dragging Insert Space (zero document mutation, O(visible) cost!)
+        if (insertSpaceOverlay is { IsDragging: true } liveSpace && Math.Abs(liveSpace.DeltaY) > 0.5)
+        {
+            double splitY = liveSpace.WorldY;
+            double dy = liveSpace.DeltaY;
+            float leftF = (float)visibleWorld.Left - 4f;
+            float rightF = (float)visibleWorld.Right + 4f;
 
-        // 5. Text Notes, Equations & Clickable Links
-        DrawTextNotes(canvas, document, visibleWorld, editingTextNoteId, selectedTextNoteIds, camera.Zoom);
-        DrawEquations(canvas, document, visibleWorld);
-        DrawLinks(canvas, document, visibleWorld);
+            // Pass 1: Content ABOVE splitY (shifts visually UP when dragging upward, stationary when dragging down)
+            double topShift = dy < 0 ? dy : 0.0;
+            canvas.Save();
+            canvas.Translate(0f, (float)topShift);
+            canvas.ClipRect(new SKRect(leftF, (float)(visibleWorld.Top - Math.Abs(dy) - 8.0), rightF, (float)splitY));
+            var topVis = new WorldRect(visibleWorld.Left, visibleWorld.Top - Math.Abs(dy), visibleWorld.Right, Math.Min(visibleWorld.Bottom - topShift, splitY));
+            int c1 = topVis.Bottom > topVis.Top ? DrawWorldContentPass(topVis) : 0;
+            canvas.Restore();
+
+            // Pass 2: Content BELOW splitY (shifts visually DOWN when dragging downward, stationary when dragging up)
+            double botShift = dy > 0 ? dy : 0.0;
+            canvas.Save();
+            canvas.Translate(0f, (float)botShift);
+            canvas.ClipRect(new SKRect(leftF, (float)splitY, rightF, (float)(visibleWorld.Bottom + Math.Abs(dy) + 8.0)));
+            var botVis = new WorldRect(visibleWorld.Left, Math.Max(visibleWorld.Top - botShift, splitY), visibleWorld.Right, visibleWorld.Bottom - botShift);
+            int c2 = botVis.Bottom > botVis.Top ? DrawWorldContentPass(botVis) : 0;
+            canvas.Restore();
+
+            LastRenderedStrokes = c1 + c2;
+        }
+        else
+        {
+            LastRenderedStrokes = DrawWorldContentPass(visibleWorld);
+        }
 
         // 6. Active selection bounding box & marquee box
         if (selectionBoundsWorld is { IsEmpty: false } selBox)
@@ -171,6 +213,16 @@ public sealed class CanvasRenderer
         if (lassoPolygonWorld is { Count: >= 2 })
         {
             DrawLassoPolygon(canvas, lassoPolygonWorld, camera.Zoom);
+        }
+
+        if (insertSpaceOverlay is { } spaceOverlay)
+        {
+            DrawInsertSpaceOverlay(canvas, visibleWorld, camera.Zoom, spaceOverlay);
+        }
+
+        if (stampGhost is { } ghost)
+        {
+            DrawStampGhost(canvas, ghost.Stamp, ghost.WorldX, ghost.WorldY, camera.Zoom);
         }
 
         canvas.Restore(); // leave world transform
@@ -327,7 +379,8 @@ public sealed class CanvasRenderer
         IPdfPageBitmapProvider pdfProvider,
         float dpiScale,
         bool deferNewPdfRasters,
-        bool isNavigating)
+        bool isNavigating,
+        Func<string?, bool>? layerFilter = null)
     {
         if (document.PdfPlacements.Count == 0)
         {
@@ -361,6 +414,7 @@ public sealed class CanvasRenderer
 
         foreach (var pdf in document.PdfPlacements)
         {
+            if (layerFilter != null && !layerFilter(pdf.LayerId)) continue;
             var (startIdx, endIdx) = pdf.GetVisiblePageRange(visibleWorld, overscanWorld);
             if (startIdx < 0 || endIdx < startIdx)
             {
@@ -369,13 +423,15 @@ public sealed class CanvasRenderer
 
             for (int pageIdx = startIdx; pageIdx <= endIdx; pageIdx++)
             {
+                var metric = pdf.Pages[pageIdx];
+                int sourcePdfPage = metric.PageIndex;
                 var rectWorld = pdf.GetPageWorldRect(pageIdx);
                 if (!rectWorld.Intersects(visibleWorld))
                 {
                     // Offscreen overscan page: only warm the background cache when settled, never draw.
                     if (!isNavigating && !deferNewPdfRasters)
                     {
-                        pdfProvider.RequestPageImage(pdf, pageIdx, dpiBucket, out _, out _, allowEnqueue: true);
+                        pdfProvider.RequestPageImage(pdf, sourcePdfPage, dpiBucket, out _, out _, allowEnqueue: true);
                     }
                     continue;
                 }
@@ -394,10 +450,21 @@ public sealed class CanvasRenderer
                 // White page sheet
                 canvas.DrawRect(skRect, paperPaint);
 
-                var pageImage = pdfProvider.RequestPageImage(pdf, pageIdx, dpiBucket, out _, out bool isSourceMissing, allowEnqueue: !deferNewPdfRasters);
+                var pageImage = pdfProvider.RequestPageImage(pdf, sourcePdfPage, dpiBucket, out _, out bool isSourceMissing, allowEnqueue: !deferNewPdfRasters);
                 if (pageImage != null)
                 {
-                    canvas.DrawImage(pageImage, skRect, imageSampling);
+                    bool isCropped = metric.CropTopFraction > 0.001 || metric.CropBottomFraction < 0.999;
+                    if (isCropped)
+                    {
+                        float srcTop = (float)(pageImage.Height * Math.Clamp(metric.CropTopFraction, 0.0, 0.99));
+                        float srcBot = (float)(pageImage.Height * Math.Clamp(metric.CropBottomFraction, 0.01, 1.0));
+                        var srcRect = new SKRect(0, srcTop, pageImage.Width, Math.Max(srcTop + 1f, srcBot));
+                        canvas.DrawImage(pageImage, srcRect, skRect, imageSampling);
+                    }
+                    else
+                    {
+                        canvas.DrawImage(pageImage, skRect, imageSampling);
+                    }
                 }
                 else if (isSourceMissing)
                 {
@@ -407,7 +474,7 @@ public sealed class CanvasRenderer
                 else
                 {
                     // Subtle loading indicator text while background thread extracts/rasterizes
-                    string loading = $"Rendering page {pageIdx + 1}...";
+                    string loading = $"Rendering page {sourcePdfPage + 1}...";
                     canvas.DrawText(loading, skRect.Left + 24, skRect.Top + 36, SKTextAlign.Left, labelFont, labelPaint);
                 }
 
@@ -417,7 +484,12 @@ public sealed class CanvasRenderer
                 // Subtle page number above top-right corner
                 if (camera.Zoom >= 0.25)
                 {
-                    string pageLabel = $"{pdf.DisplayName}  •  Page {pageIdx + 1} / {pdf.Pages.Count}";
+                    bool isSplit = metric.CropTopFraction > 0.001 || metric.CropBottomFraction < 0.999;
+                    string pageWord = BetterNotes.App.Services.AppLocalization.L("Page");
+                    string splitSuffix = BetterNotes.App.Services.AppLocalization.L("(split)");
+                    string pageLabel = isSplit
+                        ? $"{pdf.DisplayName}  •  {pageWord} {sourcePdfPage + 1} {splitSuffix}"
+                        : $"{pdf.DisplayName}  •  {pageWord} {sourcePdfPage + 1} / {pdf.Pages.Count}";
                     canvas.DrawText(
                         pageLabel,
                         skRect.Left,
@@ -432,6 +504,261 @@ public sealed class CanvasRenderer
         }
 
         return drawnPages;
+    }
+
+    private static void DrawStampGhost(
+        SKCanvas canvas,
+        SavedStamp stamp,
+        double centerWorldX,
+        double centerWorldY,
+        double zoom)
+    {
+        double ox = centerWorldX - (stamp.Width * 0.5);
+        double oy = centerWorldY - (stamp.Height * 0.5);
+
+        canvas.Save();
+        canvas.Translate((float)ox, (float)oy);
+
+        float invZoom = (float)(1.0 / Math.Max(0.25, zoom));
+        using var framePaint = new SKPaint
+        {
+            Color = new SKColor(0x7C, 0x3A, 0xED, 0xB0),
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 1.5f * invZoom,
+            PathEffect = SKPathEffect.CreateDash([6f * invZoom, 4f * invZoom], 0),
+            IsAntialias = true
+        };
+        canvas.DrawRect(new SKRect(-4f, -4f, (float)stamp.Width + 4f, (float)stamp.Height + 4f), framePaint);
+
+        using var layerPaint = new SKPaint { Color = new SKColor(255, 255, 255, 190) };
+        canvas.SaveLayer(layerPaint);
+        foreach (var s in stamp.Strokes)
+        {
+            DrawStroke(canvas, s);
+        }
+        canvas.Restore();
+        canvas.Restore();
+    }
+
+    private static void DrawA4Sheets(
+        SKCanvas canvas,
+        PageDocument document,
+        ViewportCamera camera,
+        WorldRect visibleWorld,
+        uint paperArgb,
+        bool isNavigating)
+    {
+        var sheets = document.GetA4SheetRects(visibleWorld.Bottom);
+        using var shadowPaint = new SKPaint { Color = PageShadowColor, Style = SKPaintStyle.Fill, IsAntialias = !isNavigating };
+        using var paperPaint = new SKPaint { Color = new SKColor(paperArgb), Style = SKPaintStyle.Fill };
+        using var borderPaint = new SKPaint
+        {
+            Color = PageBorderColor,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = (float)(1.0 / Math.Max(0.25, camera.Zoom)),
+            IsAntialias = !isNavigating
+        };
+        using var labelPaint = new SKPaint { Color = PageLabelColor, IsAntialias = true };
+        using var labelFont = new SKFont(SKTypeface.Default, (float)(11.5 / Math.Max(0.35, camera.Zoom)));
+
+        float shadowOffset = (float)(5.0 / Math.Max(0.5, Math.Min(camera.Zoom, 1.5)));
+        string orientLabel = document.PageLayout == PageLayoutMode.A4Landscape ? "A4 Landscape" : "A4";
+
+        for (int i = 0; i < sheets.Count; i++)
+        {
+            var r = sheets[i];
+            if (!r.Intersects(visibleWorld)) continue;
+
+            var skRect = new SKRect((float)r.Left, (float)r.Top, (float)r.Right, (float)r.Bottom);
+            var shadowRect = new SKRect(skRect.Left + shadowOffset, skRect.Top + shadowOffset, skRect.Right + shadowOffset, skRect.Bottom + shadowOffset);
+            canvas.DrawRect(shadowRect, shadowPaint);
+            canvas.DrawRect(skRect, paperPaint);
+
+            // Clip and draw background pattern strictly inside the A4 sheet
+            if (document.Background != PaperBackground.Blank)
+            {
+                canvas.Save();
+                canvas.ClipRect(skRect);
+                DrawBackgroundPatternInWorldRect(canvas, document, r, camera.Zoom);
+                canvas.Restore();
+            }
+
+            canvas.DrawRect(skRect, borderPaint);
+
+            if (camera.Zoom >= 0.22)
+            {
+                canvas.DrawText(
+                    $"{orientLabel}  •  Page {i + 1}",
+                    skRect.Left,
+                    skRect.Top - (float)(6.0 / Math.Max(0.4, camera.Zoom)),
+                    SKTextAlign.Left,
+                    labelFont,
+                    labelPaint);
+            }
+        }
+    }
+
+    internal static void DrawBackgroundPatternInWorldRect(
+        SKCanvas canvas,
+        PageDocument document,
+        WorldRect rect,
+        double zoom)
+    {
+        if (document.Background == PaperBackground.Blank) return;
+
+        double step = Math.Clamp(document.BackgroundSpacing <= 0 ? 28.0 : document.BackgroundSpacing, 10.0, 120.0);
+        while (step * zoom < 6.0) step *= 2.0;
+
+        uint lineArgb = document.BackgroundLineColorArgb == 0 ? 0xFF93C5FDu : document.BackgroundLineColorArgb;
+        using var paint = new SKPaint
+        {
+            Color = new SKColor(lineArgb),
+            IsAntialias = true
+        };
+
+        if (document.Background == PaperBackground.Dots)
+        {
+            paint.Style = SKPaintStyle.Stroke;
+            paint.StrokeWidth = (float)(2.4 / Math.Max(0.45, Math.Sqrt(zoom)));
+            paint.StrokeCap = SKStrokeCap.Round;
+            var pts = new List<SKPoint>(1024);
+            for (double y = rect.Top + step; y < rect.Bottom; y += step)
+            {
+                float fy = (float)y;
+                for (double x = rect.Left + step; x < rect.Right; x += step)
+                {
+                    pts.Add(new SKPoint((float)x, fy));
+                }
+            }
+            if (pts.Count > 0) canvas.DrawPoints(SKPointMode.Points, pts.ToArray(), paint);
+        }
+        else if (document.Background == PaperBackground.Grid)
+        {
+            paint.Style = SKPaintStyle.Stroke;
+            paint.StrokeWidth = (float)(1.0 / Math.Max(0.4, zoom));
+            var lines = new List<SKPoint>(256);
+            for (double x = rect.Left + step; x < rect.Right; x += step)
+            {
+                float fx = (float)x;
+                lines.Add(new SKPoint(fx, (float)rect.Top));
+                lines.Add(new SKPoint(fx, (float)rect.Bottom));
+            }
+            for (double y = rect.Top + step; y < rect.Bottom; y += step)
+            {
+                float fy = (float)y;
+                lines.Add(new SKPoint((float)rect.Left, fy));
+                lines.Add(new SKPoint((float)rect.Right, fy));
+            }
+            if (lines.Count > 0) canvas.DrawPoints(SKPointMode.Lines, lines.ToArray(), paint);
+        }
+        else if (document.Background == PaperBackground.Ruled)
+        {
+            paint.Style = SKPaintStyle.Stroke;
+            paint.StrokeWidth = (float)(1.0 / Math.Max(0.4, zoom));
+            var lines = new List<SKPoint>(256);
+            for (double y = rect.Top + step; y < rect.Bottom; y += step)
+            {
+                float fy = (float)y;
+                lines.Add(new SKPoint((float)rect.Left, fy));
+                lines.Add(new SKPoint((float)rect.Right, fy));
+            }
+            if (lines.Count > 0) canvas.DrawPoints(SKPointMode.Lines, lines.ToArray(), paint);
+
+            double marginX = rect.Left + 56.0;
+            if (marginX < rect.Right)
+            {
+                using var marginPaint = new SKPaint
+                {
+                    Color = new SKColor(0xF8, 0x71, 0x71, 0xB5),
+                    Style = SKPaintStyle.Stroke,
+                    StrokeWidth = (float)(1.25 / Math.Max(0.4, zoom)),
+                    IsAntialias = true
+                };
+                canvas.DrawLine((float)marginX, (float)rect.Top, (float)marginX, (float)rect.Bottom, marginPaint);
+            }
+        }
+    }
+
+    private static void DrawInsertSpaceOverlay(
+        SKCanvas canvas,
+        WorldRect visibleWorld,
+        double zoom,
+        InsertSpaceOverlay overlay)
+    {
+        float invZoom = (float)(1.0 / Math.Max(0.25, zoom));
+        var accent = overlay.WillSplitPdf
+            ? new SKColor(0xF5, 0x9E, 0x0B) // amber warning when Shift-splitting a PDF page
+            : new SKColor(0x7C, 0x3A, 0xED); // signature purple
+
+        if (overlay.IsDragging && Math.Abs(overlay.DeltaY) > 1.0)
+        {
+            float bandTop = (float)Math.Min(overlay.WorldY, overlay.WorldY + overlay.DeltaY);
+            float bandBot = (float)Math.Max(overlay.WorldY, overlay.WorldY + overlay.DeltaY);
+            using var bandPaint = new SKPaint
+            {
+                Color = accent.WithAlpha(0x28),
+                Style = SKPaintStyle.Fill
+            };
+            canvas.DrawRect(new SKRect((float)visibleWorld.Left, bandTop, (float)visibleWorld.Right, bandBot), bandPaint);
+        }
+
+        using var linePaint = new SKPaint
+        {
+            Color = accent,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 2.0f * invZoom,
+            PathEffect = SKPathEffect.CreateDash([8f * invZoom, 5f * invZoom], 0),
+            IsAntialias = true
+        };
+        float y = (float)overlay.WorldY;
+        canvas.DrawLine((float)visibleWorld.Left, y, (float)visibleWorld.Right, y, linePaint);
+
+        if (overlay.IsDragging && Math.Abs(overlay.DeltaY) > 1.0)
+        {
+            float y2 = (float)(overlay.WorldY + overlay.DeltaY);
+            canvas.DrawLine((float)visibleWorld.Left, y2, (float)visibleWorld.Right, y2, linePaint);
+        }
+
+        // Badge label on the left (vector up/down arrow icon + pure localized text, zero tofu boxes!)
+        string badge = overlay.IsDragging
+            ? $"{(overlay.DeltaY >= 0 ? "+" : "")}{Math.Round(Math.Abs(overlay.DeltaY))} px" + (overlay.WillSplitPdf ? $" ({BetterNotes.App.Services.AppLocalization.L("Split PDF")})" : "")
+            : overlay.WillSplitPdf
+                ? BetterNotes.App.Services.AppLocalization.L("Split PDF Page (Shift) — Drag to insert space (Esc to cancel)")
+                : overlay.SnappedBetweenPdfPages
+                    ? BetterNotes.App.Services.AppLocalization.L("Insert Space (Snapped between PDF pages — Hold Shift to split)")
+                    : BetterNotes.App.Services.AppLocalization.L("Drag down or up to insert space (Esc to cancel)");
+
+        using var font = new SKFont(SKTypeface.FromFamilyName("Segoe UI", SKFontStyle.Bold) ?? SKTypeface.Default, 12f * invZoom);
+        float textW = font.MeasureText(badge);
+        float iconAreaW = 18f * invZoom;
+        float bx = (float)visibleWorld.Left + 18f * invZoom;
+        float by = y - 28f * invZoom;
+        var pill = new SKRect(bx, by, bx + iconAreaW + textW + 20f * invZoom, by + 22f * invZoom);
+        using var pillBg = new SKPaint { Color = accent, Style = SKPaintStyle.Fill, IsAntialias = true };
+        using var pillTxt = new SKPaint { Color = SKColors.White, IsAntialias = true };
+        canvas.DrawRoundRect(pill, 5f * invZoom, 5f * invZoom, pillBg);
+
+        // Crisp vector up/down arrow icon drawn directly with Skia lines (never renders as a missing-glyph box)
+        using var iconStroke = new SKPaint
+        {
+            Color = SKColors.White,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 1.6f * invZoom,
+            StrokeCap = SKStrokeCap.Round,
+            StrokeJoin = SKStrokeJoin.Round,
+            IsAntialias = true
+        };
+        float ix = pill.Left + 11f * invZoom;
+        float iTop = pill.MidY - 5.5f * invZoom;
+        float iBot = pill.MidY + 5.5f * invZoom;
+        float arm = 3.2f * invZoom;
+        canvas.DrawLine(ix, iTop, ix, iBot, iconStroke);
+        canvas.DrawLine(ix - arm, iTop + arm, ix, iTop, iconStroke);
+        canvas.DrawLine(ix + arm, iTop + arm, ix, iTop, iconStroke);
+        canvas.DrawLine(ix - arm, iBot - arm, ix, iBot, iconStroke);
+        canvas.DrawLine(ix + arm, iBot - arm, ix, iBot, iconStroke);
+
+        canvas.DrawText(badge, pill.Left + iconAreaW + 8f * invZoom, pill.MidY + 4.5f * invZoom, SKTextAlign.Left, font, pillTxt);
     }
 
     private static void DrawPdfTextOverlays(
@@ -520,13 +847,119 @@ public sealed class CanvasRenderer
     /// of the same marker never stack or darken, while preserving crisp Multiply blending over
     /// PDF text and natural color mixing between different marker colors.
     /// </summary>
+    internal static (int StrokesRendered, int PdfPagesRendered) DrawDocumentLayeredContent(
+        SKCanvas canvas,
+        PageDocument document,
+        WorldRect visibleWorld,
+        InkStroke? activeStroke,
+        string? editingTextNoteId,
+        IReadOnlySet<string> selectedStrokeIds,
+        IReadOnlySet<string> selectedTextNoteIds,
+        double zoom,
+        bool isNavigating = false,
+        ViewportCamera? camera = null,
+        IPdfPageBitmapProvider? pdfProvider = null,
+        float dpiScale = 1f,
+        bool deferNewPdfRasters = false)
+    {
+        document.EnsureDefaultLayer();
+        int totalStrokes = 0;
+        int totalPdfPages = 0;
+        var layers = document.Layers;
+        var defaultNonPdfLayer = layers.FirstOrDefault(l => !l.IsPdfLayer) ?? layers[0];
+
+        for (int li = 0; li < layers.Count; li++)
+        {
+            var layer = layers[li];
+            if (!layer.IsVisible || layer.Opacity <= 0.001) continue;
+
+            string targetId = layer.Id;
+            bool isDefaultDrawingLayer = string.Equals(targetId, defaultNonPdfLayer.Id, StringComparison.Ordinal);
+            bool MatchesLayer(string? itemLayerId)
+            {
+                if (string.IsNullOrWhiteSpace(itemLayerId)) return isDefaultDrawingLayer;
+                if (string.Equals(itemLayerId, targetId, StringComparison.Ordinal)) return true;
+                if (isDefaultDrawingLayer && !layers.Any(l => string.Equals(l.Id, itemLayerId, StringComparison.Ordinal))) return true;
+                return false;
+            }
+
+            bool needsOpacityLayer = layer.Opacity < 0.999;
+            if (needsOpacityLayer)
+            {
+                byte alpha = (byte)Math.Clamp((int)Math.Round(layer.Opacity * 255.0), 0, 255);
+                using var layerPaint = new SKPaint { Color = new SKColor(255, 255, 255, alpha) };
+                canvas.SaveLayer(layerPaint);
+            }
+
+            if (camera != null && pdfProvider != null && document.PdfPlacements.Count > 0)
+            {
+                totalPdfPages += DrawPdfPlacements(
+                    canvas,
+                    document,
+                    camera,
+                    visibleWorld,
+                    pdfProvider,
+                    dpiScale,
+                    deferNewPdfRasters,
+                    isNavigating,
+                    MatchesLayer);
+            }
+
+            DrawImages(canvas, document, visibleWorld, isNavigating, MatchesLayer);
+
+            var activeHigh = activeStroke is { Tool: InkToolKind.Highlighter } && MatchesLayer(activeStroke.LayerId)
+                ? activeStroke
+                : null;
+            totalStrokes += DrawHighlighterStrokes(
+                canvas,
+                document.Strokes,
+                visibleWorld,
+                activeHigh,
+                selectedStrokeIds,
+                zoom,
+                MatchesLayer);
+
+            for (int i = 0; i < document.Strokes.Count; i++)
+            {
+                var s = document.Strokes[i];
+                if (s.Tool != InkToolKind.Pen) continue;
+                if (!MatchesLayer(s.LayerId)) continue;
+                if (!s.Bounds.Intersects(visibleWorld)) continue;
+                if (selectedStrokeIds.Contains(s.Id))
+                {
+                    DrawSelectedStrokeHalo(canvas, s, zoom);
+                }
+                DrawStroke(canvas, s);
+                totalStrokes++;
+            }
+
+            if (activeStroke is { Tool: InkToolKind.Pen } && MatchesLayer(activeStroke.LayerId))
+            {
+                DrawStroke(canvas, activeStroke);
+                totalStrokes++;
+            }
+
+            DrawTextNotes(canvas, document, visibleWorld, editingTextNoteId, selectedTextNoteIds, zoom, MatchesLayer);
+            DrawEquations(canvas, document, visibleWorld, MatchesLayer);
+            DrawLinks(canvas, document, visibleWorld, MatchesLayer);
+
+            if (needsOpacityLayer)
+            {
+                canvas.Restore();
+            }
+        }
+
+        return (totalStrokes, totalPdfPages);
+    }
+
     internal static int DrawHighlighterStrokes(
         SKCanvas canvas,
         IReadOnlyList<InkStroke> strokes,
         WorldRect visibleWorld,
         InkStroke? activeHighlighter = null,
         IReadOnlySet<string>? selectedStrokeIds = null,
-        double zoom = 1.0)
+        double zoom = 1.0,
+        Func<string?, bool>? layerFilter = null)
     {
         List<uint>? colorOrder = null;
         Dictionary<uint, List<InkStroke>>? groups = null;
@@ -555,6 +988,7 @@ public sealed class CanvasRenderer
         {
             var s = strokes[i];
             if (s.Tool != InkToolKind.Highlighter) continue;
+            if (layerFilter != null && !layerFilter(s.LayerId)) continue;
             if (!s.Bounds.Intersects(visibleWorld)) continue;
             AddVisible(s);
         }
@@ -1215,7 +1649,8 @@ public sealed class CanvasRenderer
         WorldRect visibleWorld,
         string? editingTextNoteId,
         IReadOnlySet<string> selectedTextNoteIds,
-        double zoom)
+        double zoom,
+        Func<string?, bool>? layerFilter = null)
     {
         if (document.TextNotes.Count == 0)
         {
@@ -1225,6 +1660,10 @@ public sealed class CanvasRenderer
         foreach (var note in document.TextNotes)
         {
             if (note.Id == editingTextNoteId)
+            {
+                continue;
+            }
+            if (layerFilter != null && !layerFilter(note.LayerId))
             {
                 continue;
             }
@@ -1243,7 +1682,8 @@ public sealed class CanvasRenderer
         SKCanvas canvas,
         PageDocument document,
         WorldRect visibleWorld,
-        bool isNavigating = false)
+        bool isNavigating = false,
+        Func<string?, bool>? layerFilter = null)
     {
         if (document.Images.Count == 0) return;
         var sampling = isNavigating ? FastPanSampling : HighQualitySampling;
@@ -1251,6 +1691,7 @@ public sealed class CanvasRenderer
         for (int i = 0; i < document.Images.Count; i++)
         {
             var img = document.Images[i];
+            if (layerFilter != null && !layerFilter(img.LayerId)) continue;
             if (!img.Bounds.Intersects(visibleWorld)) continue;
 
             var dest = new SKRect(
@@ -1281,18 +1722,19 @@ public sealed class CanvasRenderer
         }
     }
 
-    internal static void DrawEquations(SKCanvas canvas, PageDocument document, WorldRect visibleWorld)
+    internal static void DrawEquations(SKCanvas canvas, PageDocument document, WorldRect visibleWorld, Func<string?, bool>? layerFilter = null)
     {
         if (document.Equations.Count == 0) return;
         for (int i = 0; i < document.Equations.Count; i++)
         {
             var eq = document.Equations[i];
+            if (layerFilter != null && !layerFilter(eq.LayerId)) continue;
             if (!eq.Bounds.Intersects(visibleWorld)) continue;
             MathFormulaRenderer.DrawEquationNote(canvas, eq);
         }
     }
 
-    internal static void DrawLinks(SKCanvas canvas, PageDocument document, WorldRect visibleWorld)
+    internal static void DrawLinks(SKCanvas canvas, PageDocument document, WorldRect visibleWorld, Func<string?, bool>? layerFilter = null)
     {
         if (document.Links.Count == 0) return;
         using var font = new SKFont(SKTypeface.FromFamilyName("Segoe UI", SKFontStyle.Normal) ?? SKTypeface.Default, 13.5f);
@@ -1301,6 +1743,7 @@ public sealed class CanvasRenderer
         for (int i = 0; i < document.Links.Count; i++)
         {
             var lnk = document.Links[i];
+            if (layerFilter != null && !layerFilter(lnk.LayerId)) continue;
             if (!lnk.Bounds.Intersects(visibleWorld)) continue;
 
             var rect = new SKRect(

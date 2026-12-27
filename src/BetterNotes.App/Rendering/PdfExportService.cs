@@ -34,6 +34,7 @@ public sealed class PdfExportService
         public required float ContentOffsetYPt { get; init; }
         public required bool IsFirstSliceOfPage { get; init; }
         public bool IsCleanPdfPage { get; init; }
+        public bool IsA4SheetPage { get; init; }
     }
 
     private sealed class PlannedNotePage
@@ -582,6 +583,70 @@ public sealed class PdfExportService
             return cleanSlices;
         }
 
+        // Exact A4 Layout mode: export any inserted PDF pages above + every A4 sheet frame 1:1
+        if (doc.PageLayout != PageLayoutMode.Infinite)
+        {
+            var a4Slices = new List<PlannedPageSlice>();
+            bool first = true;
+
+            // 1. Any non-collapsed PDF pages above the A4 sheets
+            foreach (var pdf in doc.PdfPlacements)
+            {
+                if (pdf.IsCollapsed) continue;
+                for (int i = 0; i < pdf.Pages.Count; i++)
+                {
+                    var metric = pdf.Pages[i];
+                    var pageRect = pdf.GetPageWorldRect(i);
+                    float pdfW = (float)Math.Max(72.0, metric.WidthPt > 1.0 ? metric.WidthPt : pageRect.Width * WorldPxToPt);
+                    float pdfH = (float)Math.Max(72.0, metric.HeightPt > 1.0 ? metric.HeightPt : pageRect.Height * WorldPxToPt);
+                    double scale = pageRect.Width > 1e-3 ? (pdfW / pageRect.Width) : WorldPxToPt;
+                    a4Slices.Add(new PlannedPageSlice
+                    {
+                        WorldRect = pageRect,
+                        PdfWidthPt = pdfW,
+                        PdfHeightPt = pdfH,
+                        WorldToPtScale = scale,
+                        ContentOffsetXPt = 0f,
+                        ContentOffsetYPt = 0f,
+                        IsFirstSliceOfPage = first,
+                        IsCleanPdfPage = true
+                    });
+                    first = false;
+                }
+            }
+
+            // 2. Exact A4 sheet frames
+            var sheets = doc.GetA4SheetRects();
+            float a4W = doc.PageLayout == PageLayoutMode.A4Landscape ? A4HeightPt : A4WidthPt;
+            float a4H = doc.PageLayout == PageLayoutMode.A4Landscape ? A4WidthPt : A4HeightPt;
+            for (int i = 0; i < sheets.Count; i++)
+            {
+                var sheet = sheets[i];
+                if (!SliceHasContent(doc, sheet) && a4Slices.Count > 0)
+                {
+                    continue;
+                }
+                double scale = sheet.Width > 1e-3 ? (a4W / sheet.Width) : WorldPxToPt;
+                a4Slices.Add(new PlannedPageSlice
+                {
+                    WorldRect = sheet,
+                    PdfWidthPt = a4W,
+                    PdfHeightPt = a4H,
+                    WorldToPtScale = scale,
+                    ContentOffsetXPt = 0f,
+                    ContentOffsetYPt = 0f,
+                    IsFirstSliceOfPage = first,
+                    IsA4SheetPage = true
+                });
+                first = false;
+            }
+
+            if (a4Slices.Count > 0)
+            {
+                return a4Slices;
+            }
+        }
+
         // Compute tight bounding box across all strokes, non-empty text notes, and PDF placements
         double minX = double.PositiveInfinity;
         double minY = double.PositiveInfinity;
@@ -771,9 +836,12 @@ public sealed class PdfExportService
     {
         var doc = notePage.Document;
 
-        if (slice.IsCleanPdfPage)
+        if (slice.IsCleanPdfPage || slice.IsA4SheetPage)
         {
-            canvas.Clear(SKColors.White);
+            uint cleanPaperArgb = slice.IsA4SheetPage
+                ? (doc.PagePaperColorArgb == 0 ? 0xFFFFFFFFu : doc.PagePaperColorArgb)
+                : 0xFFFFFFFFu;
+            canvas.Clear(new SKColor(cleanPaperArgb));
 
             var cleanClip = new SKRect(0f, 0f, slice.PdfWidthPt, slice.PdfHeightPt);
             double cleanPanX = -(slice.WorldRect.Left * slice.WorldToPtScale);
@@ -784,21 +852,14 @@ public sealed class PdfExportService
             canvas.Translate((float)cleanPanX, (float)cleanPanY);
             canvas.Scale((float)slice.WorldToPtScale, (float)slice.WorldToPtScale);
 
-            DrawExportPdfPlacements(canvas, repository, notePage.Page.Id, doc, slice.WorldRect, openPdfStreams, drawPageBorder: false, renderDpi: 200);
-            CanvasRenderer.DrawImages(canvas, doc, slice.WorldRect);
-            CanvasRenderer.DrawHighlighterStrokes(canvas, doc.Strokes, slice.WorldRect);
-
-            for (int i = 0; i < doc.Strokes.Count; i++)
+            if (slice.IsA4SheetPage)
             {
-                var s = doc.Strokes[i];
-                if (s.Tool != InkToolKind.Pen) continue;
-                if (!s.Bounds.Intersects(slice.WorldRect)) continue;
-                CanvasRenderer.DrawStroke(canvas, s);
+                CanvasRenderer.DrawBackgroundPatternInWorldRect(canvas, doc, slice.WorldRect, 1.0);
             }
 
-            CanvasRenderer.DrawTextNotes(canvas, doc, slice.WorldRect, editingTextNoteId: null, EmptySelection, zoom: 1.0);
-            CanvasRenderer.DrawEquations(canvas, doc, slice.WorldRect);
-            CanvasRenderer.DrawLinks(canvas, doc, slice.WorldRect);
+            DrawExportPdfPlacements(canvas, repository, notePage.Page.Id, doc, slice.WorldRect, openPdfStreams, drawPageBorder: false, renderDpi: 200);
+            CanvasRenderer.DrawDocumentLayeredContent(
+                canvas, doc, slice.WorldRect, activeStroke: null, editingTextNoteId: null, EmptySelection, EmptySelection, zoom: 1.0);
 
             canvas.Restore();
             return;
@@ -828,25 +889,9 @@ public sealed class PdfExportService
         // 2. Embedded / disk PDF pages overlapping this slice (synchronous high-DPI PDFium rasterization)
         DrawExportPdfPlacements(canvas, repository, notePage.Page.Id, doc, slice.WorldRect, openPdfStreams, drawPageBorder: true, renderDpi: 150);
 
-        // 2a. Embedded Images
-        CanvasRenderer.DrawImages(canvas, doc, slice.WorldRect);
-
-        // 3. Highlighter strokes (non-stacking same-color Multiply layers)
-        CanvasRenderer.DrawHighlighterStrokes(canvas, doc.Strokes, slice.WorldRect);
-
-        // 4. Pen strokes (crisp vector paths!)
-        for (int i = 0; i < doc.Strokes.Count; i++)
-        {
-            var s = doc.Strokes[i];
-            if (s.Tool != InkToolKind.Pen) continue;
-            if (!s.Bounds.Intersects(slice.WorldRect)) continue;
-            CanvasRenderer.DrawStroke(canvas, s);
-        }
-
-        // 5. Text notes, equations & links
-        CanvasRenderer.DrawTextNotes(canvas, doc, slice.WorldRect, editingTextNoteId: null, EmptySelection, zoom: 1.0);
-        CanvasRenderer.DrawEquations(canvas, doc, slice.WorldRect);
-        CanvasRenderer.DrawLinks(canvas, doc, slice.WorldRect);
+        // 2a-5. Layered images, highlighters, pen strokes, text notes, equations & links (respecting visibility & opacity)
+        CanvasRenderer.DrawDocumentLayeredContent(
+            canvas, doc, slice.WorldRect, activeStroke: null, editingTextNoteId: null, EmptySelection, EmptySelection, zoom: 1.0);
 
         canvas.Restore();
 
@@ -887,6 +932,8 @@ public sealed class PdfExportService
 
         foreach (var pdf in doc.PdfPlacements)
         {
+            var pdfLayer = doc.FindLayer(pdf.LayerId);
+            if (!pdfLayer.IsVisible || pdfLayer.Opacity <= 0.001) continue;
             var (startIdx, endIdx) = pdf.GetVisiblePageRange(sliceWorld, overscanWorld: 8.0);
             if (startIdx < 0 || endIdx < startIdx) continue;
 
@@ -918,6 +965,8 @@ public sealed class PdfExportService
 
             for (int pageIdx = startIdx; pageIdx <= endIdx; pageIdx++)
             {
+                var metric = pdf.Pages[pageIdx];
+                int sourcePdfPage = metric.PageIndex;
                 var rectWorld = pdf.GetPageWorldRect(pageIdx);
                 var skRect = new SKRect((float)rectWorld.Left, (float)rectWorld.Top, (float)rectWorld.Right, (float)rectWorld.Bottom);
 
@@ -931,17 +980,28 @@ public sealed class PdfExportService
                         using (PdfiumGate.AcquireHighPriority())
                         {
                             stream.Position = 0;
-                            bitmap = Conversion.ToImage(stream, page: new Index(pageIdx), leaveOpen: true, password: null, options: renderOpts);
+                            bitmap = Conversion.ToImage(stream, page: new Index(sourcePdfPage), leaveOpen: true, password: null, options: renderOpts);
                         }
                         using (bitmap)
                         {
-                            canvas.DrawBitmap(bitmap, skRect);
+                            bool isCropped = metric.CropTopFraction > 0.001 || metric.CropBottomFraction < 0.999;
+                            if (isCropped)
+                            {
+                                float srcTop = (float)(bitmap.Height * Math.Clamp(metric.CropTopFraction, 0.0, 0.99));
+                                float srcBot = (float)(bitmap.Height * Math.Clamp(metric.CropBottomFraction, 0.01, 1.0));
+                                var srcRect = new SKRect(0, srcTop, bitmap.Width, Math.Max(srcTop + 1f, srcBot));
+                                canvas.DrawBitmap(bitmap, srcRect, skRect);
+                            }
+                            else
+                            {
+                                canvas.DrawBitmap(bitmap, skRect);
+                            }
                         }
                     }
                     catch
                     {
                         canvas.DrawRect(skRect, missingBg);
-                        canvas.DrawText($"Could not render PDF page {pageIdx + 1}", skRect.Left + 18, skRect.Top + 34, SKTextAlign.Left, missingFont, missingTxt);
+                        canvas.DrawText($"Could not render PDF page {sourcePdfPage + 1}", skRect.Left + 18, skRect.Top + 34, SKTextAlign.Left, missingFont, missingTxt);
                     }
                 }
                 else

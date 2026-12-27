@@ -41,6 +41,12 @@ public static class NotebookSyncMerger
 
         if (previous == null || previous.Background != current.Background)
             delta.Background = current.Background;
+        if (previous == null || previous.PageLayout != current.PageLayout)
+            delta.PageLayout = current.PageLayout;
+        if (previous == null || !LayersEqual(previous.Layers, current.Layers))
+            delta.Layers = current.Layers.Select(l => l.Clone()).ToList();
+        if (previous == null || !string.Equals(previous.ActiveLayerId, current.ActiveLayerId, StringComparison.Ordinal))
+            delta.ActiveLayerId = current.ActiveLayerId;
         if (previous == null || Math.Abs(previous.BackgroundSpacing - current.BackgroundSpacing) > 1e-4)
             delta.BackgroundSpacing = current.BackgroundSpacing;
         if (previous == null || previous.BackgroundLineColorArgb != current.BackgroundLineColorArgb)
@@ -81,6 +87,16 @@ public static class NotebookSyncMerger
         DiffList(previous?.Stopwatches, current.Stopwatches, w => w.Id, delta.UpsertedStopwatches, delta.DeletedStopwatchIds);
         DiffList(previous?.StopwatchResults, current.StopwatchResults, r => r.Id, delta.UpsertedStopwatchResults, delta.DeletedStopwatchResultIds);
         DiffList(previous?.PdfPlacements, current.PdfPlacements, p => p.Id, delta.UpsertedPdfPlacements, delta.DeletedPdfPlacementIds);
+        DiffList(previous?.MediaItems, current.MediaItems, m => m.Id, delta.UpsertedMediaItems, delta.DeletedMediaItemIds);
+
+        foreach (var m in delta.UpsertedMediaItems)
+        {
+            if (!string.IsNullOrWhiteSpace(m.EmbeddedAssetId))
+            {
+                delta.ReferencedAssets[m.EmbeddedAssetId] = assetFileNameResolver?.Invoke(m.EmbeddedAssetId)
+                    ?? (string.IsNullOrWhiteSpace(m.FileName) ? "media.bin" : m.FileName);
+            }
+        }
 
         foreach (var img in delta.UpsertedImages)
         {
@@ -103,9 +119,29 @@ public static class NotebookSyncMerger
         return delta;
     }
 
+    private static bool LayersEqual(List<CanvasLayer> a, List<CanvasLayer> b)
+    {
+        if (a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++)
+        {
+            if (!string.Equals(a[i].Id, b[i].Id, StringComparison.Ordinal) ||
+                !string.Equals(a[i].Name, b[i].Name, StringComparison.Ordinal) ||
+                a[i].IsVisible != b[i].IsVisible ||
+                a[i].IsPdfLayer != b[i].IsPdfLayer ||
+                Math.Abs(a[i].Opacity - b[i].Opacity) > 0.0005)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static bool HasAnyChange(SyncPageDocumentDelta delta)
     {
         return delta.Background.HasValue ||
+               delta.PageLayout.HasValue ||
+               delta.Layers != null ||
+               delta.ActiveLayerId != null ||
                delta.BackgroundSpacing.HasValue ||
                delta.BackgroundLineColorArgb.HasValue ||
                delta.PagePaperColorArgb.HasValue ||
@@ -117,7 +153,8 @@ public static class NotebookSyncMerger
                delta.UpsertedTodoLists.Count > 0 || delta.DeletedTodoListIds.Count > 0 ||
                delta.UpsertedStopwatches.Count > 0 || delta.DeletedStopwatchIds.Count > 0 ||
                delta.UpsertedStopwatchResults.Count > 0 || delta.DeletedStopwatchResultIds.Count > 0 ||
-               delta.UpsertedPdfPlacements.Count > 0 || delta.DeletedPdfPlacementIds.Count > 0;
+               delta.UpsertedPdfPlacements.Count > 0 || delta.DeletedPdfPlacementIds.Count > 0 ||
+               delta.UpsertedMediaItems.Count > 0 || delta.DeletedMediaItemIds.Count > 0;
     }
 
     /// <summary>
@@ -141,6 +178,9 @@ public static class NotebookSyncMerger
         }
 
         if (delta.Background.HasValue) Stamp("__page:bg", false);
+        if (delta.PageLayout.HasValue) Stamp("__page:layout", false);
+        if (delta.Layers != null) Stamp("__page:layers", false);
+        if (delta.ActiveLayerId != null) Stamp("__page:active_layer", false);
         if (delta.BackgroundSpacing.HasValue) Stamp("__page:spacing", false);
         if (delta.BackgroundLineColorArgb.HasValue) Stamp("__page:lineColor", false);
         if (delta.PagePaperColorArgb.HasValue) Stamp("__page:paperColor", false);
@@ -200,6 +240,9 @@ public static class NotebookSyncMerger
         foreach (var x in delta.UpsertedPdfPlacements) Stamp($"pdf:{x.Id}", false);
         foreach (var id in delta.DeletedPdfPlacementIds) Stamp($"pdf:{id}", true);
 
+        foreach (var x in delta.UpsertedMediaItems) Stamp($"media:{x.Id}", false);
+        foreach (var id in delta.DeletedMediaItemIds) Stamp($"media:{id}", true);
+
         return updated;
     }
 
@@ -250,6 +293,21 @@ public static class NotebookSyncMerger
             local.Background = delta.Background.Value;
             changed = true;
         }
+        if (delta.PageLayout.HasValue && TryWin("__page:layout", false) && local.PageLayout != delta.PageLayout.Value)
+        {
+            local.PageLayout = delta.PageLayout.Value;
+            changed = true;
+        }
+        if (delta.Layers != null && TryWin("__page:layers", false) && !LayersEqual(local.Layers, delta.Layers))
+        {
+            local.Layers = delta.Layers.Select(l => l.Clone()).ToList();
+            changed = true;
+        }
+        if (delta.ActiveLayerId != null && TryWin("__page:active_layer", false) && !string.Equals(local.ActiveLayerId, delta.ActiveLayerId, StringComparison.Ordinal))
+        {
+            local.ActiveLayerId = delta.ActiveLayerId;
+            changed = true;
+        }
         if (delta.BackgroundSpacing.HasValue && TryWin("__page:spacing", false) && Math.Abs(local.BackgroundSpacing - delta.BackgroundSpacing.Value) > 1e-4)
         {
             local.BackgroundSpacing = delta.BackgroundSpacing.Value;
@@ -284,6 +342,7 @@ public static class NotebookSyncMerger
         changed |= ApplyListDeltaLww(local.Stopwatches, "sw", w => w.Id, delta.UpsertedStopwatches, delta.DeletedStopwatchIds, TryWin);
         changed |= ApplyListDeltaLww(local.StopwatchResults, "swres", r => r.Id, delta.UpsertedStopwatchResults, delta.DeletedStopwatchResultIds, TryWin);
         changed |= ApplyListDeltaLww(local.PdfPlacements, "pdf", p => p.Id, delta.UpsertedPdfPlacements, delta.DeletedPdfPlacementIds, TryWin);
+        changed |= ApplyListDeltaLww(local.MediaItems, "media", m => m.Id, delta.UpsertedMediaItems, delta.DeletedMediaItemIds, TryWin);
 
         return (changed, updatedVersions);
     }
@@ -300,6 +359,12 @@ public static class NotebookSyncMerger
         if (incomingIsNewer)
         {
             if (target.Background != incoming.Background) { target.Background = incoming.Background; changed = true; }
+            if (target.PageLayout != incoming.PageLayout) { target.PageLayout = incoming.PageLayout; changed = true; }
+            if (incoming.Layers.Count > 0 && !LayersEqual(target.Layers, incoming.Layers))
+            {
+                target.Layers = incoming.Layers.Select(l => l.Clone()).ToList();
+                changed = true;
+            }
             if (Math.Abs(target.BackgroundSpacing - incoming.BackgroundSpacing) > 1e-4) { target.BackgroundSpacing = incoming.BackgroundSpacing; changed = true; }
             if (target.BackgroundLineColorArgb != incoming.BackgroundLineColorArgb) { target.BackgroundLineColorArgb = incoming.BackgroundLineColorArgb; changed = true; }
             if (target.PagePaperColorArgb != incoming.PagePaperColorArgb) { target.PagePaperColorArgb = incoming.PagePaperColorArgb; changed = true; }
@@ -314,6 +379,7 @@ public static class NotebookSyncMerger
         changed |= MergeFullList(target.Stopwatches, incoming.Stopwatches, w => w.Id, incomingIsNewer);
         changed |= MergeFullList(target.StopwatchResults, incoming.StopwatchResults, r => r.Id, incomingIsNewer);
         changed |= MergeFullList(target.PdfPlacements, incoming.PdfPlacements, p => p.Id, incomingIsNewer);
+        changed |= MergeFullList(target.MediaItems, incoming.MediaItems, m => m.Id, incomingIsNewer);
 
         return changed;
     }

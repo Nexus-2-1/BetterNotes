@@ -66,6 +66,9 @@ public sealed class SyncPageDocumentDelta
     public long RevisionCounter { get; set; }
 
     public PaperBackground? Background { get; set; }
+    public PageLayoutMode? PageLayout { get; set; }
+    public List<CanvasLayer>? Layers { get; set; }
+    public string? ActiveLayerId { get; set; }
     public double? BackgroundSpacing { get; set; }
     public uint? BackgroundLineColorArgb { get; set; }
     public uint? PagePaperColorArgb { get; set; }
@@ -98,6 +101,9 @@ public sealed class SyncPageDocumentDelta
 
     public List<PdfPlacement> UpsertedPdfPlacements { get; set; } = [];
     public List<string> DeletedPdfPlacementIds { get; set; } = [];
+
+    public List<CanvasMediaItem> UpsertedMediaItems { get; set; } = [];
+    public List<string> DeletedMediaItemIds { get; set; } = [];
 
     /// <summary>
     /// Referenced asset IDs (SHA-256) and their display filenames so receivers can hydrate missing blobs from .sync/assets/.

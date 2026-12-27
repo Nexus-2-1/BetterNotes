@@ -10,6 +10,7 @@ publish/
 *.db-wal
 
 # Local development scripts & scratch files (kept local on dev PC only)
+.agents/
 scripts/
 publish.bat
 run.bat

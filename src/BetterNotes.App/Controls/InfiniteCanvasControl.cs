@@ -9,6 +9,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using BetterNotes.App.Rendering;
+using BetterNotes.App.Services;
 using BetterNotes.Core.Canvas;
 using BetterNotes.Core.History;
 using BetterNotes.Core.Models;
@@ -36,7 +37,8 @@ public sealed class InfiniteCanvasControl : Grid
         SelectText,
         Shape,
         Laser,
-        Snapshot
+        Snapshot,
+        InsertSpace
     }
 
     private enum SelectionHandle
@@ -82,6 +84,7 @@ public sealed class InfiniteCanvasControl : Grid
     private readonly Border _zoomNavBar;
     private readonly Button _btnZoomResetValue;
     private readonly Button _btnZoomResetIcon;
+    private readonly LayerPanelOverlay _layerPanel;
     private bool _isSyncingScrollBars;
     private bool _isDraggingScrollBar;
     private bool _isUpdatingPdfPageText;
@@ -137,6 +140,25 @@ public sealed class InfiniteCanvasControl : Grid
     private InkToolKind _activeShapeToolKind = InkToolKind.Pen;
     private uint _activeShapeColorArgb = 0xFF000000;
     private double _activeShapeWidth = 2.4;
+
+    // Insert Space tool state
+    private double? _insertSpaceHoverWorldY;
+    private bool _insertSpaceDragging;
+    private double _insertSpaceAnchorWorldY;
+    private double _insertSpaceCurrentDeltaY;
+    private bool _insertSpaceAllowSplit;
+    private bool _insertSpaceSnappedBetweenPdf;
+
+    // Image OCR drag-selection state (using Select Text tool)
+    private ImagePlacement? _imageOcrSelTarget;
+    private ImageOcrResult? _imageOcrSelResult;
+    private (double X, double Y) _imageOcrDragStartWorld;
+    private bool _isDraggingImageOcrText;
+
+    // Follow-mouse stamp placement state
+    private SavedStamp? _placingStamp;
+    private (double X, double Y)? _placingStampWorld;
+    private readonly DispatcherTimer _liveDateTimeTimer;
     private StrokeLineStyle _activeShapeLineStyle = StrokeLineStyle.Solid;
     private DateTime _lastPenTapUtc = DateTime.MinValue;
     private Point _lastPenTapPoint;
@@ -321,6 +343,9 @@ public sealed class InfiniteCanvasControl : Grid
     public int PdfSearchMatchCount => _pdfSearchMatches.Count;
     public int ActivePdfSearchMatchIndex => _activePdfSearchMatchIndex;
 
+    public bool SelectAllLayers { get; set; }
+    public bool EraseAllLayers { get; set; }
+
     public event Action? DocumentModified;
     public event Action? CameraChanged;
     public event Action? ViewportChanged;
@@ -344,6 +369,12 @@ public sealed class InfiniteCanvasControl : Grid
     public event Action<double, double>? CopyLinkToPositionRequested;
     public event Action<double, double>? LinkPositionPicked;
     public event Action? PasteRequested;
+    public event Action<CanvasShapeKind, InkStroke>? GraphShapeInserted;
+    public event Action<InkStroke>? EditGraphLabelsRequested;
+    public event Action<TextNote>? EditDateTimeFormatRequested;
+    public event Action? InsertSpaceCancelled;
+    public event Action<IReadOnlyList<InkStroke>>? SaveSelectedStrokesAsStampRequested;
+    public event Action<ImagePlacement>? CopyImageOcrTextRequested;
 
     public InfiniteCanvasControl(PdfRenderService pdfService, PdfTextService pdfTextService)
     {
@@ -641,6 +672,17 @@ public sealed class InfiniteCanvasControl : Grid
         _bottomNavHost.Children.Add(_pdfPageNavBar);
         _bottomNavHost.Children.Add(_zoomNavBar);
 
+        _layerPanel = new LayerPanelOverlay();
+        _layerPanel.LayersVisualChanged += InvalidateCanvas;
+        _layerPanel.LayersChanged += () =>
+        {
+            ClearSelection();
+            DocumentModified?.Invoke();
+            InvalidateCanvas();
+        };
+        _layerPanel.RenameLayerRequested += OnRenameLayerRequested;
+        _layerPanel.DeleteLayerRequested += OnDeleteLayerRequested;
+
         _rulerOverlay = new CanvasRulerOverlay();
 
         Children.Add(_skCanvas);
@@ -649,6 +691,7 @@ public sealed class InfiniteCanvasControl : Grid
         Children.Add(_rulerOverlay);
         Children.Add(_vScrollBar);
         Children.Add(_hScrollBar);
+        Children.Add(_layerPanel);
         Children.Add(_bottomNavHost);
 
         // Mouse events (strictly filtered so stylus/touch never leak here)
@@ -693,6 +736,10 @@ public sealed class InfiniteCanvasControl : Grid
             UpdateFloatingDeleteButton();
             UpdateNavigationChrome();
         };
+
+        _liveDateTimeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _liveDateTimeTimer.Tick += (_, _) => TickLiveDateTimeStamps();
+        _liveDateTimeTimer.Start();
     }
 
     public void ApplyToolPreset(DrawingToolPreset preset)
@@ -749,6 +796,8 @@ public sealed class InfiniteCanvasControl : Grid
         ClearPdfTextSelection();
         ClearPdfSearchMatches();
         _document = doc;
+        _document.EnsureDefaultLayer();
+        _layerPanel.BindDocument(_document);
         _camera.PanX = Math.Min(0.0, doc.CameraPanX);
         _camera.PanY = Math.Min(0.0, doc.CameraPanY);
         _camera.SetZoomClamped(doc.CameraZoom <= 0 ? 1.0 : doc.CameraZoom);
@@ -800,6 +849,8 @@ public sealed class InfiniteCanvasControl : Grid
         StopCameraMotion();
         CommitActiveTextEdit();
         _history.Execute(new AddPdfPlacementAction(_document, placement, onExecuted, onUndone));
+        _document.EnsureDefaultLayer();
+        _layerPanel.Refresh();
         if (ActualWidth > 120 && ActualHeight > 120)
         {
             _camera.FramePdfWithRightSpace(placement, ActualWidth, ActualHeight, rightMarginRatio: 0.34);
@@ -820,6 +871,8 @@ public sealed class InfiniteCanvasControl : Grid
         CommitActiveTextEdit();
         ClearPdfTextSelection();
         _history.Execute(new RemovePdfPlacementsAction(_document, [(placement, idx)]));
+        _document.EnsureDefaultLayer();
+        _layerPanel.Refresh();
         DocumentModified?.Invoke();
         UpdateNavigationChrome();
         InvalidateCanvas();
@@ -836,6 +889,8 @@ public sealed class InfiniteCanvasControl : Grid
             .Select((p, i) => (p, i))
             .ToList();
         _history.Execute(new RemovePdfPlacementsAction(_document, indexed));
+        _document.EnsureDefaultLayer();
+        _layerPanel.Refresh();
         DocumentModified?.Invoke();
         UpdateNavigationChrome();
         InvalidateCanvas();
@@ -919,6 +974,7 @@ public sealed class InfiniteCanvasControl : Grid
         if (_history.Undo())
         {
             PruneStaleSelectionIds();
+            _layerPanel.Refresh();
             UpdateFloatingDeleteButton();
             UpdateNavigationChrome();
             DocumentModified?.Invoke();
@@ -932,6 +988,7 @@ public sealed class InfiniteCanvasControl : Grid
         if (_history.Redo())
         {
             PruneStaleSelectionIds();
+            _layerPanel.Refresh();
             UpdateFloatingDeleteButton();
             UpdateNavigationChrome();
             DocumentModified?.Invoke();
@@ -1538,7 +1595,9 @@ public sealed class InfiniteCanvasControl : Grid
                 _activePdfSearchHighlightRects,
                 deferNewPdfRasters: _panInertia.CurrentSpeed > 1200.0,
                 clipWorldOverride: expandedWorld,
-                isNavigating: IsNavigatingNow);
+                isNavigating: IsNavigatingNow,
+                insertSpaceOverlay: BuildInsertSpaceOverlay(),
+                stampGhost: BuildStampGhost());
         });
 
         if (!stamped)
@@ -1569,7 +1628,9 @@ public sealed class InfiniteCanvasControl : Grid
             _allPdfSearchHighlightRects,
             _activePdfSearchHighlightRects,
             deferNewPdfRasters: _panInertia.CurrentSpeed > 1200.0,
-            isNavigating: IsNavigatingNow);
+            isNavigating: IsNavigatingNow,
+            insertSpaceOverlay: BuildInsertSpaceOverlay(),
+            stampGhost: BuildStampGhost());
     }
 
     // ==================== NATIVE WIN32 WM_POINTER ROUTING (PEN & TOUCH) ====================
@@ -1763,6 +1824,18 @@ public sealed class InfiniteCanvasControl : Grid
                 return true;
             }
 
+            if (CurrentTool == CanvasTool.InsertSpace)
+            {
+                StopCameraMotion();
+                CommitActiveTextEdit();
+                ClearSelection();
+                _stylusMode = PointerActiveMode.InsertSpace;
+                BeginInsertSpaceDrag(localPos.X, localPos.Y);
+                InputDeviceChanged?.Invoke("Pen • Insert Space");
+                InvalidateCanvas();
+                return true;
+            }
+
             if (CurrentTool == CanvasTool.SelectText)
             {
                 StopCameraMotion();
@@ -1946,6 +2019,10 @@ public sealed class InfiniteCanvasControl : Grid
                 case PointerActiveMode.Snapshot:
                     UpdateSnapshotDrag(localPos);
                     break;
+
+                case PointerActiveMode.InsertSpace:
+                    UpdateInsertSpaceDrag(localPos.X, localPos.Y);
+                    break;
             }
             return true;
         }
@@ -1990,6 +2067,9 @@ public sealed class InfiniteCanvasControl : Grid
                     break;
                 case PointerActiveMode.Snapshot:
                     FinishSnapshotDrag();
+                    break;
+                case PointerActiveMode.InsertSpace:
+                    FinishInsertSpaceDrag();
                     break;
             }
 
@@ -2693,6 +2773,7 @@ public sealed class InfiniteCanvasControl : Grid
         }
         if (IsPointOverChildElement(_vScrollBar, screenPos)) return true;
         if (IsPointOverChildElement(_hScrollBar, screenPos)) return true;
+        if (IsPointOverChildElement(_layerPanel, screenPos)) return true;
         if (IsPointOverChildElement(_bottomNavHost, screenPos)) return true;
         if (_rulerOverlay.IsScreenPointInsideRuler(screenPos, marginPx: -4.0)) return true;
         if (ExternalOverlayHitTest?.Invoke(screenPos, device, toolOverride) == true) return true;
@@ -2836,6 +2917,20 @@ public sealed class InfiniteCanvasControl : Grid
             return;
         }
 
+        if (CurrentTool == CanvasTool.InsertSpace)
+        {
+            StopCameraMotion();
+            CommitActiveTextEdit();
+            ClearSelection();
+            _mouseMode = PointerActiveMode.InsertSpace;
+            BeginInsertSpaceDrag(pos.X, pos.Y);
+            CaptureMouse();
+            SetCanvasCursor(Cursors.SizeNS);
+            InputDeviceChanged?.Invoke("Mouse • Insert Space");
+            InvalidateCanvas();
+            return;
+        }
+
         if (CurrentTool == CanvasTool.Pan)
         {
             if (TryBeginActiveSelectionTransform(pos.X, pos.Y, handleHitRadiusPx: 14.0, boxExpandPx: 8.0, out bool stylusPanScaling))
@@ -2859,6 +2954,18 @@ public sealed class InfiniteCanvasControl : Grid
             CaptureStylus();
             _stylusMode = PointerActiveMode.Pan;
             _lastStylusPanPoint = pos;
+            return;
+        }
+
+        if (CurrentTool == CanvasTool.InsertSpace)
+        {
+            StopCameraMotion();
+            CommitActiveTextEdit();
+            ClearSelection();
+            CaptureStylus();
+            _stylusMode = PointerActiveMode.InsertSpace;
+            BeginInsertSpaceDrag(pos.X, pos.Y);
+            InvalidateCanvas();
             return;
         }
 
@@ -3045,6 +3152,11 @@ public sealed class InfiniteCanvasControl : Grid
                 var snapPos = e.GetPosition(this);
                 UpdateSnapshotDrag(snapPos);
                 break;
+
+            case PointerActiveMode.InsertSpace:
+                var insPos = e.GetPosition(this);
+                UpdateInsertSpaceDrag(insPos.X, insPos.Y);
+                break;
         }
     }
 
@@ -3091,6 +3203,9 @@ public sealed class InfiniteCanvasControl : Grid
                 break;
             case PointerActiveMode.Snapshot:
                 FinishSnapshotDrag();
+                break;
+            case PointerActiveMode.InsertSpace:
+                FinishInsertSpaceDrag();
                 break;
         }
     }
@@ -3323,6 +3438,7 @@ public sealed class InfiniteCanvasControl : Grid
                 miClear.Click += (_, _) => ClearPdfTextSelection();
                 ctx.Items.Add(miCopy);
                 ctx.Items.Add(miClear);
+                AppLocalization.TranslateVisualTree(ctx);
                 ctx.IsOpen = true;
                 e.Handled = true;
                 return;
@@ -3330,8 +3446,25 @@ public sealed class InfiniteCanvasControl : Grid
             return;
         }
 
+        if (e.ChangedButton == MouseButton.Right && _placingStamp != null)
+        {
+            CancelStampPlacement();
+            e.Handled = true;
+            return;
+        }
+
         if (e.ChangedButton != MouseButton.Left)
         {
+            return;
+        }
+
+        if (_placingStamp != null)
+        {
+            var (swx, swy) = _camera.ScreenToWorld(pos.X, pos.Y);
+            var stampToPlace = _placingStamp;
+            CancelStampPlacement();
+            InsertSavedStampAt(stampToPlace, swx, swy);
+            e.Handled = true;
             return;
         }
 
@@ -3355,6 +3488,20 @@ public sealed class InfiniteCanvasControl : Grid
         {
             _mouseMode = PointerActiveMode.None;
             InputDeviceChanged?.Invoke("Mouse • Edit Text");
+            return;
+        }
+
+        if (CurrentTool == CanvasTool.InsertSpace)
+        {
+            StopCameraMotion();
+            CommitActiveTextEdit();
+            ClearSelection();
+            _mouseMode = PointerActiveMode.InsertSpace;
+            BeginInsertSpaceDrag(pos.X, pos.Y);
+            CaptureMouse();
+            SetCanvasCursor(Cursors.SizeNS);
+            InputDeviceChanged?.Invoke("Mouse • Insert Space");
+            InvalidateCanvas();
             return;
         }
 
@@ -3579,6 +3726,33 @@ public sealed class InfiniteCanvasControl : Grid
             return;
         }
 
+        if (_mouseMode == PointerActiveMode.InsertSpace && e.LeftButton == MouseButtonState.Pressed)
+        {
+            UpdateInsertSpaceDrag(pos.X, pos.Y);
+            return;
+        }
+
+        if (_placingStamp != null)
+        {
+            var (swx, swy) = _camera.ScreenToWorld(pos.X, pos.Y);
+            _placingStampWorld = (swx, swy);
+            SetCanvasCursor(Cursors.Cross);
+            InvalidateCanvas();
+            return;
+        }
+
+        // Hover visuals for Insert Space
+        if (CurrentTool == CanvasTool.InsertSpace)
+        {
+            UpdateInsertSpaceHover(pos.X, pos.Y);
+            SetCanvasCursor(Cursors.SizeNS);
+        }
+        else if (_insertSpaceHoverWorldY.HasValue)
+        {
+            _insertSpaceHoverWorldY = null;
+            InvalidateCanvas();
+        }
+
         // Hover visuals for Mouse
         if (_isBuildingPolygon)
         {
@@ -3707,6 +3881,7 @@ public sealed class InfiniteCanvasControl : Grid
                 miClear.Click += (_, _) => ClearPdfTextSelection();
                 ctx.Items.Add(miCopy);
                 ctx.Items.Add(miClear);
+                AppLocalization.TranslateVisualTree(ctx);
                 ctx.IsOpen = true;
                 e.Handled = true;
                 return;
@@ -3749,6 +3924,9 @@ public sealed class InfiniteCanvasControl : Grid
             case PointerActiveMode.Snapshot:
                 FinishSnapshotDrag();
                 break;
+            case PointerActiveMode.InsertSpace:
+                FinishInsertSpaceDrag();
+                break;
         }
 
         e.Handled = true;
@@ -3756,6 +3934,11 @@ public sealed class InfiniteCanvasControl : Grid
 
     private void OnCanvasMouseLeave(object sender, MouseEventArgs e)
     {
+        if (_insertSpaceHoverWorldY.HasValue && !_insertSpaceDragging)
+        {
+            _insertSpaceHoverWorldY = null;
+            InvalidateCanvas();
+        }
         if (_stylusMode == PointerActiveMode.None && _mouseMode != PointerActiveMode.Erase)
         {
             HideEraserCursor();
@@ -3838,6 +4021,36 @@ public sealed class InfiniteCanvasControl : Grid
             {
                 _polygonVerticesWorld.RemoveAt(_polygonVerticesWorld.Count - 1);
                 RenderPolygonPreview();
+                e.Handled = true;
+                return;
+            }
+        }
+
+        if (e.Key == Key.Escape)
+        {
+            if (_placingStamp != null)
+            {
+                CancelStampPlacement();
+                e.Handled = true;
+                return;
+            }
+            if (_insertSpaceDragging || CurrentTool == CanvasTool.InsertSpace)
+            {
+                _insertSpaceDragging = false;
+                _insertSpaceCurrentDeltaY = 0;
+                _insertSpaceHoverWorldY = null;
+                if (_mouseMode == PointerActiveMode.InsertSpace)
+                {
+                    _mouseMode = PointerActiveMode.None;
+                    ReleaseMouseCapture();
+                }
+                if (_stylusMode == PointerActiveMode.InsertSpace)
+                {
+                    _stylusMode = PointerActiveMode.None;
+                    ReleaseStylusCapture();
+                }
+                InsertSpaceCancelled?.Invoke();
+                InvalidateCanvas();
                 e.Handled = true;
                 return;
             }
@@ -4337,6 +4550,19 @@ public sealed class InfiniteCanvasControl : Grid
 
         foreach (var snap in _scaleBeforeNotes)
         {
+            if (!string.IsNullOrWhiteSpace(snap.Note.GraphGroupId))
+            {
+                // Graph axis labels & tick numbers scale strictly proportionally with the graph without inflating/drifting
+                double nx = Math.Max(0.0, anchorX + ((snap.X - anchorX) * scaleX));
+                double ny = Math.Max(0.0, anchorY + ((snap.Y - anchorY) * scaleY));
+                snap.Note.X = nx;
+                snap.Note.Y = ny;
+                snap.Note.Width = Math.Max(12.0, snap.Width * scaleX);
+                snap.Note.Height = Math.Max(10.0, snap.Height * scaleY);
+                snap.Note.FontSize = Math.Clamp(snap.FontSize * widthScale, 5.5, 96.0);
+                continue;
+            }
+
             double icx = snap.X + (snap.Width * 0.5);
             double icy = snap.Y + (snap.Height * 0.5);
             double ncx = anchorX + ((icx - anchorX) * scaleX);
@@ -4735,6 +4961,7 @@ public sealed class InfiniteCanvasControl : Grid
                 var polyBounds = StrokeGeometry.ComputePolygonBounds(_lassoPointsWorld);
                 foreach (var s in _document.Strokes)
                 {
+                    if (!IsItemInSelectionScope(s.LayerId)) continue;
                     if (StrokeGeometry.IsStrokeCompletelyInsidePolygon(s, _lassoPointsWorld, polyBounds))
                     {
                         _selectedStrokeIds.Add(s.Id);
@@ -4742,6 +4969,7 @@ public sealed class InfiniteCanvasControl : Grid
                 }
                 foreach (var n in _document.TextNotes)
                 {
+                    if (!IsItemInSelectionScope(n.LayerId)) continue;
                     if (StrokeGeometry.IsRectCompletelyInsidePolygon(n.Bounds, _lassoPointsWorld, polyBounds))
                     {
                         _selectedTextNoteIds.Add(n.Id);
@@ -4749,6 +4977,7 @@ public sealed class InfiniteCanvasControl : Grid
                 }
                 foreach (var img in _document.Images)
                 {
+                    if (!IsItemInSelectionScope(img.LayerId)) continue;
                     if (StrokeGeometry.IsRectCompletelyInsidePolygon(img.Bounds, _lassoPointsWorld, polyBounds))
                     {
                         _selectedImageIds.Add(img.Id);
@@ -4756,6 +4985,7 @@ public sealed class InfiniteCanvasControl : Grid
                 }
                 foreach (var eq in _document.Equations)
                 {
+                    if (!IsItemInSelectionScope(eq.LayerId)) continue;
                     if (StrokeGeometry.IsRectCompletelyInsidePolygon(eq.Bounds, _lassoPointsWorld, polyBounds))
                     {
                         _selectedEquationIds.Add(eq.Id);
@@ -4763,6 +4993,7 @@ public sealed class InfiniteCanvasControl : Grid
                 }
                 foreach (var lnk in _document.Links)
                 {
+                    if (!IsItemInSelectionScope(lnk.LayerId)) continue;
                     if (StrokeGeometry.IsRectCompletelyInsidePolygon(lnk.Bounds, _lassoPointsWorld, polyBounds))
                     {
                         _selectedLinkIds.Add(lnk.Id);
@@ -4785,23 +5016,23 @@ public sealed class InfiniteCanvasControl : Grid
             {
                 foreach (var s in _document.Strokes)
                 {
-                    if (s.Bounds.Intersects(rect)) _selectedStrokeIds.Add(s.Id);
+                    if (IsItemInSelectionScope(s.LayerId) && s.Bounds.Intersects(rect)) _selectedStrokeIds.Add(s.Id);
                 }
                 foreach (var n in _document.TextNotes)
                 {
-                    if (n.Bounds.Intersects(rect)) _selectedTextNoteIds.Add(n.Id);
+                    if (IsItemInSelectionScope(n.LayerId) && n.Bounds.Intersects(rect)) _selectedTextNoteIds.Add(n.Id);
                 }
                 foreach (var img in _document.Images)
                 {
-                    if (img.Bounds.Intersects(rect)) _selectedImageIds.Add(img.Id);
+                    if (IsItemInSelectionScope(img.LayerId) && img.Bounds.Intersects(rect)) _selectedImageIds.Add(img.Id);
                 }
                 foreach (var eq in _document.Equations)
                 {
-                    if (eq.Bounds.Intersects(rect)) _selectedEquationIds.Add(eq.Id);
+                    if (IsItemInSelectionScope(eq.LayerId) && eq.Bounds.Intersects(rect)) _selectedEquationIds.Add(eq.Id);
                 }
                 foreach (var lnk in _document.Links)
                 {
-                    if (lnk.Bounds.Intersects(rect)) _selectedLinkIds.Add(lnk.Id);
+                    if (IsItemInSelectionScope(lnk.LayerId) && lnk.Bounds.Intersects(rect)) _selectedLinkIds.Add(lnk.Id);
                 }
             }
             _marqueeWorld = null;
@@ -4862,11 +5093,77 @@ public sealed class InfiniteCanvasControl : Grid
         }
     }
 
+    private bool IsItemInLayerScope(string? itemLayerId, bool allowAllLayers)
+    {
+        _document.EnsureDefaultLayer();
+        var layer = _document.FindLayer(itemLayerId);
+        if (!layer.IsVisible) return false;
+        if (allowAllLayers) return true;
+        return string.Equals(layer.Id, _document.ActiveLayerId, StringComparison.Ordinal);
+    }
+
+    private bool IsItemInSelectionScope(string? itemLayerId) => IsItemInLayerScope(itemLayerId, SelectAllLayers);
+    private bool IsItemInEraserScope(string? itemLayerId) => IsItemInLayerScope(itemLayerId, EraseAllLayers);
+
+    private string GetActiveLayerIdForNewItem()
+    {
+        _document.EnsureDefaultLayer();
+        var active = _document.FindLayer(_document.ActiveLayerId);
+        if (!active.IsVisible)
+        {
+            active.IsVisible = true;
+            _layerPanel.Refresh();
+        }
+        return active.Id;
+    }
+
+    private void OnRenameLayerRequested(CanvasLayer layer)
+    {
+        var owner = Window.GetWindow(this);
+        string? name = AppDialog.PromptText(owner, "Rename Layer", "Enter a new name for this layer:", layer.Name);
+        if (string.IsNullOrWhiteSpace(name)) return;
+        layer.Name = name.Trim();
+        _layerPanel.Refresh();
+        DocumentModified?.Invoke();
+    }
+
+    private void OnDeleteLayerRequested(CanvasLayer layer)
+    {
+        _document.EnsureDefaultLayer();
+        if (_document.Layers.Count <= 1) return;
+
+        string before = JsonSerializer.Serialize(_document);
+        string targetId = layer.Id;
+        bool isDefault = _document.Layers[0].Id == targetId;
+
+        bool Matches(string? lid) =>
+            string.Equals(lid, targetId, StringComparison.Ordinal) ||
+            (isDefault && string.IsNullOrWhiteSpace(lid));
+
+        _document.Strokes.RemoveAll(s => Matches(s.LayerId));
+        _document.TextNotes.RemoveAll(n => Matches(n.LayerId));
+        _document.Images.RemoveAll(im => Matches(im.LayerId));
+        _document.Equations.RemoveAll(eq => Matches(eq.LayerId));
+        _document.Links.RemoveAll(l => Matches(l.LayerId));
+        _document.PdfPlacements.RemoveAll(p => Matches(p.LayerId));
+        _document.Layers.Remove(layer);
+        _document.EnsureDefaultLayer();
+
+        string after = JsonSerializer.Serialize(_document);
+        _history.RecordAlreadyExecuted(new DocumentSnapshotUndoAction(_document, "Delete Layer", before, after));
+        ClearSelection();
+        _layerPanel.Refresh();
+        DocumentModified?.Invoke();
+        HistoryChanged?.Invoke();
+        InvalidateCanvas();
+    }
+
     private InkStroke? FindStrokeAt(double wx, double wy)
     {
         double hitRadiusWorld = 10.0 / Math.Max(0.2, _camera.Zoom);
         for (int i = _document.Strokes.Count - 1; i >= 0; i--)
         {
+            if (!IsItemInSelectionScope(_document.Strokes[i].LayerId)) continue;
             if (StrokeGeometry.HitTestStroke(_document.Strokes[i], wx, wy, hitRadiusWorld))
             {
                 return _document.Strokes[i];
@@ -4968,6 +5265,7 @@ public sealed class InfiniteCanvasControl : Grid
 
     private void UpdateFloatingDeleteButton()
     {
+        ExpandSelectionForGraphGroups();
         UpdateFloatingPdfCopyBar();
 
         var bounds = ComputeSelectionBoundsWorld();
@@ -5271,6 +5569,7 @@ public sealed class InfiniteCanvasControl : Grid
                 }
 
                 emptyCtx.PlacementTarget = this;
+                AppLocalization.TranslateVisualTree(emptyCtx);
                 emptyCtx.IsOpen = true;
                 return true;
             }
@@ -5355,19 +5654,22 @@ public sealed class InfiniteCanvasControl : Grid
             }
         }
 
-        var miOutline = new MenuItem
+        if (HasSelectedStrokes || hasTextNotes)
         {
-            Header = HasSelectedStrokes
-                ? (hasClosedShape ? "Outline & Style..." : "Colour & Style...")
-                : "Text Colour...",
-            Style = itemStyle
-        };
-        miOutline.Click += (_, _) =>
-        {
-            RequestSelectionColorPicker?.Invoke(_floatingColorButton, GetPrimarySelectedColorArgb());
-        };
-        ctx.Items.Add(miOutline);
-        ctx.Items.Add(new Separator());
+            var miOutline = new MenuItem
+            {
+                Header = HasSelectedStrokes
+                    ? (hasClosedShape ? "Outline & Style..." : "Colour & Style...")
+                    : "Text Colour...",
+                Style = itemStyle
+            };
+            miOutline.Click += (_, _) =>
+            {
+                RequestSelectionColorPicker?.Invoke(_floatingColorButton, GetPrimarySelectedColorArgb());
+            };
+            ctx.Items.Add(miOutline);
+            ctx.Items.Add(new Separator());
+        }
 
         var miCopy = new MenuItem { Header = "Copy  (Ctrl+C)", Style = itemStyle };
         miCopy.Click += (_, _) => CopySelectionToClipboard();
@@ -5380,6 +5682,83 @@ public sealed class InfiniteCanvasControl : Grid
         var miCut = new MenuItem { Header = "Cut  (Ctrl+X)", Style = itemStyle };
         miCut.Click += (_, _) => CutSelectionToClipboard();
         ctx.Items.Add(miCut);
+
+        // Date/Time Stamp update action
+        var selectedDateTimeNotes = _document.TextNotes
+            .Where(n => _selectedTextNoteIds.Contains(n.Id) && n.IsDateTimeStamp)
+            .ToList();
+        if (selectedDateTimeNotes.Count > 0)
+        {
+            ctx.Items.Add(new Separator());
+            if (selectedDateTimeNotes.Count == 1)
+            {
+                var targetDt = selectedDateTimeNotes[0];
+                var miChangeFmt = new MenuItem { Header = "🕒 Change Date/Time Format...", Style = itemStyle };
+                miChangeFmt.Click += (_, _) => EditDateTimeFormatRequested?.Invoke(targetDt);
+                ctx.Items.Add(miChangeFmt);
+            }
+
+            var miUpdateTime = new MenuItem { Header = "↻ Update to Current Date/Time", Style = itemStyle };
+            miUpdateTime.Click += (_, _) => UpdateDateTimeNotesToNow(selectedDateTimeNotes);
+            ctx.Items.Add(miUpdateTime);
+
+            bool anyLive = selectedDateTimeNotes.Any(n => n.AutoUpdateDateTime);
+            var miToggleLive = new MenuItem
+            {
+                Header = anyLive ? "⏸ Stop Live Auto-Update" : "▶ Enable Live Auto-Update",
+                Style = itemStyle
+            };
+            miToggleLive.Click += (_, _) => ToggleDateTimeLiveUpdate(selectedDateTimeNotes, !anyLive);
+            ctx.Items.Add(miToggleLive);
+        }
+
+        // Graph labels edit / remove when a graph stroke is selected
+        var selectedGraphStroke = _document.Strokes.FirstOrDefault(s =>
+            _selectedStrokeIds.Contains(s.Id) &&
+            s.ShapeKind is CanvasShapeKind.Graph1Quadrant or CanvasShapeKind.Graph4Quadrant or CanvasShapeKind.Graph3D);
+        if (selectedGraphStroke != null)
+        {
+            ctx.Items.Add(new Separator());
+            var miEditGraph = new MenuItem { Header = "📊 Edit Graph Labels...", Style = itemStyle };
+            miEditGraph.Click += (_, _) => EditGraphLabelsRequested?.Invoke(selectedGraphStroke);
+            ctx.Items.Add(miEditGraph);
+
+            if (!string.IsNullOrWhiteSpace(selectedGraphStroke.GraphGroupId))
+            {
+                var miRemoveGraph = new MenuItem { Header = "🗑 Remove Graph Labels", Style = itemStyle };
+                miRemoveGraph.Click += (_, _) => RemoveGraphLabels(selectedGraphStroke);
+                ctx.Items.Add(miRemoveGraph);
+            }
+        }
+
+        // Save selected strokes as reusable stamp
+        if (_selectedStrokeIds.Count > 0)
+        {
+            ctx.Items.Add(new Separator());
+            var miSaveStamp = new MenuItem { Header = "🏷 Save as Stamp...", Style = itemStyle };
+            miSaveStamp.Click += (_, _) =>
+            {
+                var strokes = _document.Strokes.Where(s => _selectedStrokeIds.Contains(s.Id)).ToList();
+                if (strokes.Count > 0)
+                {
+                    SaveSelectedStrokesAsStampRequested?.Invoke(strokes);
+                }
+            };
+            ctx.Items.Add(miSaveStamp);
+        }
+
+        // OCR Copy Text from selected image
+        if (_selectedImageIds.Count == 1)
+        {
+            var imgTarget = _document.Images.FirstOrDefault(im => _selectedImageIds.Contains(im.Id));
+            if (imgTarget != null)
+            {
+                ctx.Items.Add(new Separator());
+                var miOcr = new MenuItem { Header = "🔍 Copy Text from Image (OCR)", Style = itemStyle };
+                miOcr.Click += (_, _) => CopyImageOcrTextRequested?.Invoke(imgTarget);
+                ctx.Items.Add(miOcr);
+            }
+        }
 
         if (BetterNotes.App.Services.GitHubUpdateService.EnableBeautifyHandwritingFeature && HasSelectedFreehandStrokes)
         {
@@ -5420,8 +5799,15 @@ public sealed class InfiniteCanvasControl : Grid
         ctx.Items.Add(miDelete);
 
         ctx.PlacementTarget = this;
+        AppLocalization.TranslateVisualTree(ctx);
         ctx.IsOpen = true;
         return true;
+    }
+
+    public void RefreshLocalization()
+    {
+        AppLocalization.TranslateVisualTree(this);
+        _layerPanel.Refresh();
     }
 
     // ==================== INTERACTIVE GEOMETRIC SHAPE DRAWING ====================
@@ -5736,6 +6122,7 @@ public sealed class InfiniteCanvasControl : Grid
                 Tool = _activeShapeToolKind,
                 LineStyle = _activeShapeLineStyle,
                 ShapeKind = CanvasShapeKind.ClosedLoop,
+                LayerId = GetActiveLayerIdForNewItem(),
                 ColorArgb = _activeShapeColorArgb,
                 FillColorArgb = 0x00000000,
                 BaseWidth = _activeShapeWidth,
@@ -5777,6 +6164,7 @@ public sealed class InfiniteCanvasControl : Grid
             Tool = _activeShapeToolKind,
             LineStyle = _activeShapeLineStyle,
             ShapeKind = ActiveShapeKind,
+            LayerId = GetActiveLayerIdForNewItem(),
             ColorArgb = _activeShapeColorArgb,
             FillColorArgb = 0x00000000, // Default: transparent / no fill
             BaseWidth = _activeShapeWidth,
@@ -5790,10 +6178,426 @@ public sealed class InfiniteCanvasControl : Grid
         DocumentModified?.Invoke();
         InvalidateCanvas();
 
+        if (ActiveShapeKind is CanvasShapeKind.Graph1Quadrant or CanvasShapeKind.Graph4Quadrant or CanvasShapeKind.Graph3D)
+        {
+            var capturedKind = ActiveShapeKind;
+            var capturedStroke = shapeStroke;
+            Dispatcher.BeginInvoke(() => GraphShapeInserted?.Invoke(capturedKind, capturedStroke));
+        }
+
         if (!LockShapeDrawingMode)
         {
             ShapePlacementCompleted?.Invoke();
         }
+    }
+
+    // ==================== PAGE LAYOUT, COLLAPSIBLE PDF, INSERT SPACE, STAMPS & GRAPH LABELS ====================
+
+    public void SetPageLayout(PageLayoutMode layout)
+    {
+        if (_document.PageLayout == layout) return;
+        string before = JsonSerializer.Serialize(_document);
+        _document.PageLayout = layout;
+        string after = JsonSerializer.Serialize(_document);
+        _history.RecordAlreadyExecuted(new DocumentSnapshotUndoAction(_document, "Change page layout", before, after));
+        UpdateScrollBars();
+        DocumentModified?.Invoke();
+        HistoryChanged?.Invoke();
+        InvalidateCanvas();
+    }
+
+    private (SavedStamp Stamp, double WorldX, double WorldY)? BuildStampGhost()
+    {
+        if (_placingStamp != null && _placingStampWorld is { } pt)
+        {
+            return (_placingStamp, pt.X, pt.Y);
+        }
+        return null;
+    }
+
+    public void BeginStampPlacement(SavedStamp stamp)
+    {
+        CommitActiveTextEdit();
+        ClearSelection();
+        _placingStamp = stamp;
+        var (cx, cy) = _camera.ScreenToWorld(Math.Max(100, ActualWidth * 0.5), Math.Max(100, ActualHeight * 0.5));
+        _placingStampWorld = (cx, cy);
+        SetCanvasCursor(Cursors.Cross);
+        Focus();
+        InvalidateCanvas();
+    }
+
+    public void CancelStampPlacement()
+    {
+        if (_placingStamp == null) return;
+        _placingStamp = null;
+        _placingStampWorld = null;
+        SetCanvasCursor(Cursors.Arrow);
+        InvalidateCanvas();
+    }
+
+    public IReadOnlyList<InkStroke> GetSelectedStrokes()
+    {
+        if (_selectedStrokeIds.Count == 0) return [];
+        return _document.Strokes.Where(s => _selectedStrokeIds.Contains(s.Id)).ToList();
+    }
+
+    private void ExpandSelectionForGraphGroups()
+    {
+        if (_selectedStrokeIds.Count == 0 && _selectedTextNoteIds.Count == 0) return;
+
+        HashSet<string>? groupIds = null;
+        foreach (var s in _document.Strokes)
+        {
+            if (_selectedStrokeIds.Contains(s.Id) && !string.IsNullOrWhiteSpace(s.GraphGroupId))
+            {
+                (groupIds ??= []).Add(s.GraphGroupId);
+            }
+        }
+        foreach (var n in _document.TextNotes)
+        {
+            if (_selectedTextNoteIds.Contains(n.Id) && !string.IsNullOrWhiteSpace(n.GraphGroupId))
+            {
+                (groupIds ??= []).Add(n.GraphGroupId);
+            }
+        }
+
+        if (groupIds == null) return;
+
+        foreach (var s in _document.Strokes)
+        {
+            if (!string.IsNullOrWhiteSpace(s.GraphGroupId) && groupIds.Contains(s.GraphGroupId))
+            {
+                _selectedStrokeIds.Add(s.Id);
+            }
+        }
+        foreach (var n in _document.TextNotes)
+        {
+            if (!string.IsNullOrWhiteSpace(n.GraphGroupId) && groupIds.Contains(n.GraphGroupId))
+            {
+                _selectedTextNoteIds.Add(n.Id);
+            }
+        }
+    }
+
+    private void TickLiveDateTimeStamps()
+    {
+        if (_document.TextNotes.Count == 0) return;
+        bool anyChanged = false;
+        var now = DateTime.Now;
+        foreach (var n in _document.TextNotes)
+        {
+            if (!n.IsDateTimeStamp || !n.AutoUpdateDateTime) continue;
+            if (_editingTextNote != null && _editingTextNote.Id == n.Id) continue;
+            string fmt = string.IsNullOrWhiteSpace(n.DateTimeFormat) ? "g" : n.DateTimeFormat;
+            string next = now.ToString(fmt, AppLocalization.CurrentCulture);
+            if (!string.Equals(n.Text, next, StringComparison.Ordinal))
+            {
+                n.SetPlainTextPreservingStyle(next);
+                anyChanged = true;
+            }
+        }
+        if (anyChanged)
+        {
+            InvalidateCanvas();
+        }
+    }
+
+    private void ToggleDateTimeLiveUpdate(List<TextNote> notes, bool enableLive)
+    {
+        if (notes.Count == 0) return;
+        string before = JsonSerializer.Serialize(_document);
+        foreach (var n in notes)
+        {
+            n.AutoUpdateDateTime = enableLive;
+            if (enableLive)
+            {
+                string fmt = string.IsNullOrWhiteSpace(n.DateTimeFormat) ? "g" : n.DateTimeFormat;
+                n.SetPlainTextPreservingStyle(DateTime.Now.ToString(fmt, AppLocalization.CurrentCulture));
+            }
+        }
+        string after = JsonSerializer.Serialize(_document);
+        _history.RecordAlreadyExecuted(new DocumentSnapshotUndoAction(_document, "Toggle Live Date/Time", before, after));
+        DocumentModified?.Invoke();
+        HistoryChanged?.Invoke();
+        InvalidateCanvas();
+    }
+
+    public void ReplaceGraphLabelsAndTicks(InkStroke graphStroke, IReadOnlyList<TextNote> newNotes, IReadOnlyList<InkStroke> newTicks)
+    {
+        string before = JsonSerializer.Serialize(_document);
+        if (!string.IsNullOrWhiteSpace(graphStroke.GraphGroupId))
+        {
+            string gid = graphStroke.GraphGroupId;
+            _document.TextNotes.RemoveAll(n => string.Equals(n.GraphGroupId, gid, StringComparison.Ordinal));
+            _document.Strokes.RemoveAll(s => s.Id != graphStroke.Id && string.Equals(s.GraphGroupId, gid, StringComparison.Ordinal));
+        }
+        foreach (var s in newTicks) { s.LayerId = graphStroke.LayerId ?? GetActiveLayerIdForNewItem(); _document.Strokes.Add(s); }
+        foreach (var n in newNotes) { n.LayerId = graphStroke.LayerId ?? GetActiveLayerIdForNewItem(); _document.TextNotes.Add(n); }
+        string after = JsonSerializer.Serialize(_document);
+        _history.RecordAlreadyExecuted(new DocumentSnapshotUndoAction(_document, "Edit Graph Labels", before, after));
+        ClearSelection();
+        _selectedStrokeIds.Add(graphStroke.Id);
+        UpdateFloatingDeleteButton();
+        UpdateScrollBars();
+        DocumentModified?.Invoke();
+        HistoryChanged?.Invoke();
+        InvalidateCanvas();
+    }
+
+    public void RemoveGraphLabels(InkStroke graphStroke)
+    {
+        if (string.IsNullOrWhiteSpace(graphStroke.GraphGroupId)) return;
+        string gid = graphStroke.GraphGroupId;
+        string before = JsonSerializer.Serialize(_document);
+        _document.TextNotes.RemoveAll(n => string.Equals(n.GraphGroupId, gid, StringComparison.Ordinal));
+        _document.Strokes.RemoveAll(s => s.Id != graphStroke.Id && string.Equals(s.GraphGroupId, gid, StringComparison.Ordinal));
+        graphStroke.GraphGroupId = null;
+        graphStroke.GraphLabelsJson = null;
+        string after = JsonSerializer.Serialize(_document);
+        _history.RecordAlreadyExecuted(new DocumentSnapshotUndoAction(_document, "Remove Graph Labels", before, after));
+        ClearSelection();
+        _selectedStrokeIds.Add(graphStroke.Id);
+        UpdateFloatingDeleteButton();
+        DocumentModified?.Invoke();
+        HistoryChanged?.Invoke();
+        InvalidateCanvas();
+    }
+
+    private CanvasRenderer.InsertSpaceOverlay? BuildInsertSpaceOverlay()
+    {
+        if (_insertSpaceDragging)
+        {
+            return new CanvasRenderer.InsertSpaceOverlay(
+                _insertSpaceAnchorWorldY,
+                IsDragging: true,
+                _insertSpaceCurrentDeltaY,
+                _insertSpaceAllowSplit,
+                _insertSpaceSnappedBetweenPdf);
+        }
+
+        if (CurrentTool == CanvasTool.InsertSpace && _insertSpaceHoverWorldY.HasValue)
+        {
+            bool shiftHeld = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+            var res = CanvasInsertSpaceService.ResolveInsertY(_document, _insertSpaceHoverWorldY.Value, shiftHeld);
+            return new CanvasRenderer.InsertSpaceOverlay(
+                res.EffectiveY,
+                IsDragging: false,
+                DeltaY: 0,
+                res.WillSplitPdf,
+                res.SnappedBetweenPdfPages);
+        }
+
+        return null;
+    }
+
+    private void UpdateInsertSpaceHover(double screenX, double screenY)
+    {
+        var (_, wy) = _camera.ScreenToWorld(screenX, screenY);
+        _insertSpaceHoverWorldY = wy;
+        InvalidateCanvas();
+    }
+
+    private void BeginInsertSpaceDrag(double screenX, double screenY)
+    {
+        var (_, wy) = _camera.ScreenToWorld(screenX, screenY);
+        bool shiftHeld = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+        var res = CanvasInsertSpaceService.ResolveInsertY(_document, wy, shiftHeld);
+        _insertSpaceDragging = true;
+        _insertSpaceAnchorWorldY = res.EffectiveY;
+        _insertSpaceCurrentDeltaY = 0;
+        _insertSpaceAllowSplit = res.WillSplitPdf;
+        _insertSpaceSnappedBetweenPdf = res.SnappedBetweenPdfPages;
+        _insertSpaceHoverWorldY = res.EffectiveY;
+        InvalidateCanvas();
+    }
+
+    private void UpdateInsertSpaceDrag(double screenX, double screenY)
+    {
+        if (!_insertSpaceDragging) return;
+        var (_, wy) = _camera.ScreenToWorld(screenX, screenY);
+        _insertSpaceCurrentDeltaY = wy - _insertSpaceAnchorWorldY;
+        InvalidateCanvas();
+    }
+
+    public bool CancelActiveModesOnEscape()
+    {
+        if (_placingStamp != null)
+        {
+            CancelStampPlacement();
+            return true;
+        }
+        if (_insertSpaceDragging || CurrentTool == CanvasTool.InsertSpace)
+        {
+            _insertSpaceDragging = false;
+            _insertSpaceCurrentDeltaY = 0;
+            _insertSpaceHoverWorldY = null;
+            if (_mouseMode == PointerActiveMode.InsertSpace)
+            {
+                _mouseMode = PointerActiveMode.None;
+                ReleaseMouseCapture();
+            }
+            if (_stylusMode == PointerActiveMode.InsertSpace)
+            {
+                _stylusMode = PointerActiveMode.None;
+                ReleaseStylusCapture();
+            }
+            InsertSpaceCancelled?.Invoke();
+            InvalidateCanvas();
+            return true;
+        }
+        return false;
+    }
+
+    public void UpdateDateTimeNoteFormat(TextNote note, string format, bool autoUpdateLive)
+    {
+        string before = JsonSerializer.Serialize(_document);
+        string fmt = string.IsNullOrWhiteSpace(format) ? "g" : format;
+        note.DateTimeFormat = fmt;
+        note.AutoUpdateDateTime = autoUpdateLive;
+        note.SetPlainTextPreservingStyle(DateTime.Now.ToString(fmt, AppLocalization.CurrentCulture));
+        note.Width = Math.Max(note.Width, note.Text.Length * 10 + 36);
+        string after = JsonSerializer.Serialize(_document);
+        _history.RecordAlreadyExecuted(new DocumentSnapshotUndoAction(_document, "Change Date/Time Format", before, after));
+        DocumentModified?.Invoke();
+        HistoryChanged?.Invoke();
+        InvalidateCanvas();
+    }
+
+    private void FinishInsertSpaceDrag()
+    {
+        if (!_insertSpaceDragging) return;
+        double anchorY = _insertSpaceAnchorWorldY;
+        double deltaY = _insertSpaceCurrentDeltaY;
+        bool allowSplit = _insertSpaceAllowSplit;
+        _insertSpaceDragging = false;
+        _insertSpaceCurrentDeltaY = 0;
+
+        if (Math.Abs(deltaY) >= 4.0)
+        {
+            // When dragging UP (deltaY < 0), shift everything BELOW anchorY down by +absDelta AND
+            // pan the camera down by absDelta*zoom so items above appear to move up seamlessly even when PDFs start at Y=0!
+            bool draggedUp = deltaY < 0;
+            double shiftDown = Math.Abs(deltaY);
+            string before = JsonSerializer.Serialize(_document);
+            if (CanvasInsertSpaceService.ApplyInsertSpace(_document, anchorY, shiftDown, allowSplit))
+            {
+                if (draggedUp)
+                {
+                    _camera.PanY -= shiftDown * _camera.Zoom;
+                }
+                string after = JsonSerializer.Serialize(_document);
+                _history.RecordAlreadyExecuted(new DocumentSnapshotUndoAction(_document, "Insert Space", before, after));
+                UpdateScrollBars();
+                DocumentModified?.Invoke();
+                HistoryChanged?.Invoke();
+                CameraChanged?.Invoke();
+            }
+        }
+        InvalidateCanvas();
+    }
+
+    public void InsertDateTimeStampAtViewportCenter(string? format = null, bool autoUpdateLive = false)
+    {
+        CommitActiveTextEdit();
+        var (cx, cy) = _camera.ScreenToWorld(Math.Max(100, ActualWidth * 0.5), Math.Max(100, ActualHeight * 0.45));
+        string fmt = string.IsNullOrWhiteSpace(format) ? "g" : format;
+        string formatted = DateTime.Now.ToString(fmt, AppLocalization.CurrentCulture);
+        var note = new TextNote
+        {
+            X = cx - 90,
+            Y = cy - 16,
+            Width = Math.Max(140, formatted.Length * 10 + 36),
+            Height = 36,
+            Text = formatted,
+            FontSize = 15,
+            ColorArgb = 0xFF334155u,
+            BackgroundColorArgb = 0xFFF1F5F9u,
+            BorderColorArgb = 0xFFCBD5E1u,
+            BorderThickness = 1.0,
+            IsDateTimeStamp = true,
+            DateTimeFormat = fmt,
+            AutoUpdateDateTime = autoUpdateLive,
+            LayerId = GetActiveLayerIdForNewItem()
+        };
+        _history.Execute(new AddTextNoteAction(_document, note));
+        ClearSelection();
+        _selectedTextNoteIds.Add(note.Id);
+        SelectionChanged?.Invoke();
+        UpdateScrollBars();
+        DocumentModified?.Invoke();
+        HistoryChanged?.Invoke();
+        InvalidateCanvas();
+    }
+
+    private void UpdateDateTimeNotesToNow(List<TextNote> notes)
+    {
+        if (notes.Count == 0) return;
+        string before = JsonSerializer.Serialize(_document);
+        foreach (var n in notes)
+        {
+            string fmt = string.IsNullOrWhiteSpace(n.DateTimeFormat) ? "g" : n.DateTimeFormat;
+            n.SetPlainTextPreservingStyle(DateTime.Now.ToString(fmt, AppLocalization.CurrentCulture));
+        }
+        string after = JsonSerializer.Serialize(_document);
+        _history.RecordAlreadyExecuted(new DocumentSnapshotUndoAction(_document, "Update Date/Time", before, after));
+        DocumentModified?.Invoke();
+        HistoryChanged?.Invoke();
+        InvalidateCanvas();
+    }
+
+    public void InsertSavedStampAtViewportCenter(SavedStamp stamp)
+    {
+        var (cx, cy) = _camera.ScreenToWorld(Math.Max(100, ActualWidth * 0.5), Math.Max(100, ActualHeight * 0.5));
+        InsertSavedStampAt(stamp, cx, cy);
+    }
+
+    public void InsertSavedStampAt(SavedStamp stamp, double centerWorldX, double centerWorldY)
+    {
+        if (stamp.Strokes.Count == 0) return;
+        CommitActiveTextEdit();
+        double offsetX = centerWorldX - (stamp.Width * 0.5);
+        double offsetY = centerWorldY - (stamp.Height * 0.5);
+
+        string activeLayerId = GetActiveLayerIdForNewItem();
+        var clones = new List<InkStroke>(stamp.Strokes.Count);
+        foreach (var src in stamp.Strokes)
+        {
+            var copy = new InkStroke
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Tool = src.Tool,
+                LineStyle = src.LineStyle,
+                ShapeKind = src.ShapeKind,
+                LayerId = activeLayerId,
+                ColorArgb = src.ColorArgb,
+                FillColorArgb = src.FillColorArgb,
+                BaseWidth = src.BaseWidth,
+                Points = src.Points.Select(p => new InkPoint(p.X + offsetX, p.Y + offsetY, p.Pressure)).ToList(),
+                SubPaths = src.SubPaths?.Select(sp => sp.Select(p => new InkPoint(p.X + offsetX, p.Y + offsetY, p.Pressure)).ToList()).ToList()
+            };
+            copy.RecalculateBounds();
+            clones.Add(copy);
+        }
+
+        _history.Execute(new PasteItemsAction(_document, clones, [], [], [], []));
+        ClearSelection();
+        foreach (var c in clones) _selectedStrokeIds.Add(c.Id);
+        SelectionChanged?.Invoke();
+        UpdateScrollBars();
+        DocumentModified?.Invoke();
+        HistoryChanged?.Invoke();
+        InvalidateCanvas();
+    }
+
+    public void AddGraphLabelsAndTicks(IReadOnlyList<TextNote> notes, IReadOnlyList<InkStroke> tickStrokes)
+    {
+        if (notes.Count == 0 && tickStrokes.Count == 0) return;
+        _history.Execute(new PasteItemsAction(_document, tickStrokes, notes, [], [], []));
+        UpdateScrollBars();
+        DocumentModified?.Invoke();
+        HistoryChanged?.Invoke();
+        InvalidateCanvas();
     }
 
     public void CancelShapeDrag()
@@ -5847,9 +6651,57 @@ public sealed class InfiniteCanvasControl : Grid
         var (wx, wy) = _camera.ScreenToWorld(screenX, screenY);
         if (!TryHitTestPdfPage(wx, wy, out var pdf, out int pageIdx, out double u, out double v))
         {
+            // Fallback: check if user clicked/dragged inside an embedded image for OCR text selection
+            var hitImg = _document.Images.LastOrDefault(im => im.Bounds.Contains(wx, wy));
+            if (hitImg != null && !string.IsNullOrWhiteSpace(hitImg.EmbeddedAssetId))
+            {
+                var bytes = CanvasRenderer.EmbeddedImageBytesResolver?.Invoke(hitImg.EmbeddedAssetId);
+                var ocr = ImageOcrService.Shared.RecognizeSync(hitImg.EmbeddedAssetId, bytes);
+                if (ocr.Words.Count > 0)
+                {
+                    _pdfTextSelPlacement = null;
+                    _pdfTextSelLayout = null;
+                    _pdfTextSelPageIndex = -1;
+                    _imageOcrSelTarget = hitImg;
+                    _imageOcrSelResult = ocr;
+                    _imageOcrDragStartWorld = (wx, wy);
+                    _floatingPdfCopyButton.Content = AppLocalization.L("📋 Copy Text");
+
+                    if (isDoubleClick)
+                    {
+                        _isDraggingImageOcrText = false;
+                        var hitWord = ocr.Words.FirstOrDefault(w => ImageOcrService.ToWorldRect(hitImg, w).Contains(wx, wy));
+                        _pdfTextSelectionRectsWorld.Clear();
+                        if (!string.IsNullOrEmpty(hitWord.Text))
+                        {
+                            _pdfTextSelectionRectsWorld.Add(ImageOcrService.ToWorldRect(hitImg, hitWord));
+                            _selectedPdfText = hitWord.Text;
+                        }
+                        else
+                        {
+                            foreach (var w in ocr.Words) _pdfTextSelectionRectsWorld.Add(ImageOcrService.ToWorldRect(hitImg, w));
+                            _selectedPdfText = ocr.FullText;
+                        }
+                        UpdateFloatingPdfCopyBar();
+                    }
+                    else
+                    {
+                        _isDraggingImageOcrText = true;
+                        _pdfTextSelectionRectsWorld.Clear();
+                        _selectedPdfText = string.Empty;
+                        _floatingPdfCopyBar.Visibility = Visibility.Collapsed;
+                    }
+                    return;
+                }
+            }
+
             ClearPdfTextSelection();
             return;
         }
+
+        _imageOcrSelTarget = null;
+        _imageOcrSelResult = null;
+        _isDraggingImageOcrText = false;
 
         var layout = _pdfTextService.GetPageTextLayout(pdf, pageIdx);
         if (layout == null || layout.CharCount == 0)
@@ -5868,7 +6720,7 @@ public sealed class InfiniteCanvasControl : Grid
         _pdfTextSelPlacement = pdf;
         _pdfTextSelPageIndex = pageIdx;
         _pdfTextSelLayout = layout;
-        _floatingPdfCopyButton.Content = "📋 Copy Text";
+        _floatingPdfCopyButton.Content = AppLocalization.L("📋 Copy Text");
 
         if (isDoubleClick)
         {
@@ -5892,6 +6744,29 @@ public sealed class InfiniteCanvasControl : Grid
 
     private void UpdatePdfTextSelection(double screenX, double screenY)
     {
+        if (_isDraggingImageOcrText && _imageOcrSelTarget != null && _imageOcrSelResult != null)
+        {
+            var (iwx, iwy) = _camera.ScreenToWorld(screenX, screenY);
+            var selBox = new WorldRect(
+                Math.Min(_imageOcrDragStartWorld.X, iwx),
+                Math.Min(_imageOcrDragStartWorld.Y, iwy),
+                Math.Max(_imageOcrDragStartWorld.X, iwx),
+                Math.Max(_imageOcrDragStartWorld.Y, iwy));
+            _pdfTextSelectionRectsWorld.Clear();
+            var picked = new List<string>();
+            foreach (var w in _imageOcrSelResult.Words)
+            {
+                var wr = ImageOcrService.ToWorldRect(_imageOcrSelTarget, w);
+                if (wr.Intersects(selBox))
+                {
+                    _pdfTextSelectionRectsWorld.Add(wr);
+                    picked.Add(w.Text);
+                }
+            }
+            _selectedPdfText = string.Join(" ", picked);
+            return;
+        }
+
         if (!_isDraggingPdfText || _pdfTextSelPlacement == null || _pdfTextSelLayout == null || _pdfTextSelPageIndex < 0)
         {
             return;
@@ -5913,6 +6788,18 @@ public sealed class InfiniteCanvasControl : Grid
 
     private void FinishPdfTextSelection()
     {
+        if (_isDraggingImageOcrText)
+        {
+            _isDraggingImageOcrText = false;
+            if (_pdfTextSelectionRectsWorld.Count == 0)
+            {
+                ClearPdfTextSelection();
+                return;
+            }
+            UpdateFloatingPdfCopyBar();
+            return;
+        }
+
         if (_isDraggingPdfText)
         {
             _isDraggingPdfText = false;
@@ -5968,7 +6855,7 @@ public sealed class InfiniteCanvasControl : Grid
             Clipboard.SetText(_selectedPdfText);
             _internalClipboardJson = null;
             _lastSnapshotPngBytes = null;
-            _floatingPdfCopyButton.Content = "✓ Copied!";
+            _floatingPdfCopyButton.Content = AppLocalization.L("✓ Copied!");
             return true;
         }
         catch
@@ -6092,6 +6979,7 @@ public sealed class InfiniteCanvasControl : Grid
         {
             Tool = kind,
             LineStyle = ActiveLineStyle,
+            LayerId = GetActiveLayerIdForNewItem(),
             ColorArgb = kind == InkToolKind.Highlighter ? HighlighterColorArgb : PenColorArgb,
             BaseWidth = kind == InkToolKind.Highlighter ? HighlighterWidth : PenWidth
         };
@@ -6391,6 +7279,7 @@ public sealed class InfiniteCanvasControl : Grid
             for (int i = _document.Strokes.Count - 1; i >= 0; i--)
             {
                 var stroke = _document.Strokes[i];
+                if (!IsItemInEraserScope(stroke.LayerId)) continue;
                 if (StrokeGeometry.HitTestStrokeSegment(stroke, ax, ay, bx, by, radiusWorld))
                 {
                     ExpandDirtyRect(ref dirtyWorldBounds, stroke.Bounds);
@@ -6408,6 +7297,7 @@ public sealed class InfiniteCanvasControl : Grid
         for (int i = _document.Strokes.Count - 1; i >= 0; i--)
         {
             var stroke = _document.Strokes[i];
+            if (!IsItemInEraserScope(stroke.LayerId)) continue;
             if (stroke.IsShape)
             {
                 if (StrokeGeometry.HitTestStrokeSegment(stroke, ax, ay, bx, by, radiusWorld))
@@ -6496,6 +7386,7 @@ public sealed class InfiniteCanvasControl : Grid
     {
         for (int i = _document.TextNotes.Count - 1; i >= 0; i--)
         {
+            if (!IsItemInSelectionScope(_document.TextNotes[i].LayerId)) continue;
             if (_document.TextNotes[i].Bounds.Contains(wx, wy))
             {
                 return _document.TextNotes[i];
@@ -6515,6 +7406,7 @@ public sealed class InfiniteCanvasControl : Grid
             FontFamily = _defaultTextFontFamily,
             FontSize = _defaultTextFontSize,
             ColorArgb = _defaultTextColorArgb,
+            LayerId = GetActiveLayerIdForNewItem(),
             Text = string.Empty,
             Paragraphs =
             [
@@ -6540,6 +7432,12 @@ public sealed class InfiniteCanvasControl : Grid
 
     private void BeginEditTextNote(TextNote note, bool invokedByTouchOrPen = false)
     {
+        if (note.IsDateTimeStamp)
+        {
+            // Date/Time stamps are non-editable directly so live auto-update never breaks; open Format dialog instead
+            EditDateTimeFormatRequested?.Invoke(note);
+            return;
+        }
         CommitActiveTextEdit();
         _editingTextNote = note;
         _selectedStrokeIds.Clear();
@@ -7886,6 +8784,7 @@ public sealed class InfiniteCanvasControl : Grid
     {
         for (int i = _document.Images.Count - 1; i >= 0; i--)
         {
+            if (!IsItemInSelectionScope(_document.Images[i].LayerId)) continue;
             if (_document.Images[i].Bounds.Contains(wx, wy)) return _document.Images[i];
         }
         return null;
@@ -7895,6 +8794,7 @@ public sealed class InfiniteCanvasControl : Grid
     {
         for (int i = _document.Equations.Count - 1; i >= 0; i--)
         {
+            if (!IsItemInSelectionScope(_document.Equations[i].LayerId)) continue;
             if (_document.Equations[i].Bounds.Contains(wx, wy)) return _document.Equations[i];
         }
         return null;
@@ -7904,6 +8804,7 @@ public sealed class InfiniteCanvasControl : Grid
     {
         for (int i = _document.Links.Count - 1; i >= 0; i--)
         {
+            if (!IsItemInSelectionScope(_document.Links[i].LayerId)) continue;
             if (_document.Links[i].Bounds.Contains(wx, wy)) return _document.Links[i];
         }
         return null;
@@ -7958,6 +8859,7 @@ public sealed class InfiniteCanvasControl : Grid
         {
             EmbeddedAssetId = embeddedAssetId,
             FileName = fileName,
+            LayerId = GetActiveLayerIdForNewItem(),
             X = x,
             Y = y,
             Width = w,
@@ -7983,6 +8885,7 @@ public sealed class InfiniteCanvasControl : Grid
         var (cx, cy) = GetViewportCenterWorld();
         var eq = new EquationNote
         {
+            LayerId = GetActiveLayerIdForNewItem(),
             X = Math.Max(16.0, cx - (w * 0.5)),
             Y = Math.Max(16.0, cy - (h * 0.5)),
             Width = w,
@@ -8022,6 +8925,7 @@ public sealed class InfiniteCanvasControl : Grid
         link.Y = Math.Max(16.0, (worldY ?? cy) - (h * 0.5));
         link.Width = w;
         link.Height = h;
+        link.LayerId = GetActiveLayerIdForNewItem();
 
         _history.Execute(new AddCanvasLinkAction(_document, link));
         ClearSelection();

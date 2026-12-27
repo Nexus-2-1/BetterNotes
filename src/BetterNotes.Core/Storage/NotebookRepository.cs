@@ -1578,13 +1578,23 @@ public sealed class NotebookRepository
     /// Safe to call from background render threads.
     /// </summary>
     public string? EnsureEmbeddedPdfCached(string assetId, string? preferredPageId = null)
+        => EnsureEmbeddedAssetCached(assetId, ".pdf", preferredPageId);
+
+    public string? EnsureEmbeddedMediaCached(string assetId, string fileName, string? preferredPageId = null)
+    {
+        string ext = Path.GetExtension(fileName);
+        if (string.IsNullOrWhiteSpace(ext) || ext.Length > 8) ext = ".bin";
+        return EnsureEmbeddedAssetCached(assetId, ext, preferredPageId);
+    }
+
+    private string? EnsureEmbeddedAssetCached(string assetId, string extension, string? preferredPageId = null)
     {
         if (string.IsNullOrWhiteSpace(assetId)) return null;
 
         string safeName = new string(assetId.Where(char.IsLetterOrDigit).ToArray());
         if (string.IsNullOrWhiteSpace(safeName)) return null;
 
-        string cachePath = Path.Combine(PdfCacheDirectory, $"{safeName}.pdf");
+        string cachePath = Path.Combine(PdfCacheDirectory, $"{safeName}{extension}");
 
         INotebookStore? preferred = null;
         List<INotebookStore> allStores;

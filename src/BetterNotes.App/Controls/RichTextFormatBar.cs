@@ -4,6 +4,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using BetterNotes.App.Services;
 using BetterNotes.Core.Models;
 
 namespace BetterNotes.App.Controls;
@@ -340,7 +341,10 @@ public sealed class RichTextFormatBar : Border
         });
         host.Children.Add(_dropdownPopup);
         Child = host;
+        AppLocalization.TranslateVisualTree(this);
     }
+
+    public void RefreshLocalization() => AppLocalization.TranslateVisualTree(this);
 
     public void UpdateFromState(RichTextFormatState state)
     {
@@ -729,6 +733,7 @@ public sealed class RichTextFormatBar : Border
         };
         card.SetResourceReference(Border.BackgroundProperty, "BgCardDark");
         card.SetResourceReference(Border.BorderBrushProperty, "BorderDark");
+        AppLocalization.TranslateVisualTree(card);
 
         _dropdownPopup.PlacementTarget = anchor;
         _dropdownPopup.Child = card;

@@ -142,10 +142,12 @@
                             </StackPanel>
                             <Button x:Name="BtnToolPan" Content="✋ Pan" ToolTip="Pan Canvas (5)"
                                     Style="{StaticResource RibbonToolButtonStyle}" Tag="Pan" Click="BtnTool_Click"/>
-                            <Button x:Name="BtnToolSelectText" Content="I Select PDF Text" ToolTip="Select &amp; Copy PDF Text (7)"
+                            <Button x:Name="BtnToolSelectText" Content="I Select Text" ToolTip="Select &amp; Copy PDF or Image Text (OCR) (7)"
                                     Style="{StaticResource RibbonToolButtonStyle}" Tag="SelectText" Click="BtnTool_Click"/>
                             <Button x:Name="BtnToolText" Content="T Text" ToolTip="Text Note (6) — Or double-click canvas"
                                     Style="{StaticResource RibbonToolButtonStyle}" Tag="Text" Click="BtnTool_Click"/>
+                            <Button x:Name="BtnToolInsertSpace" Content="↕ Space" ToolTip="Insert Space — Drag down to move content down (Hold Shift to split a PDF page)"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Tag="InsertSpace" Click="BtnTool_Click"/>
 
                             <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="7,0"/>
 
@@ -181,6 +183,8 @@
                                     Style="{StaticResource RibbonToolButtonStyle}" Padding="6,4" Margin="2,0,0,0" Click="BtnToggleRuler_Click"/>
                             <Button x:Name="BtnToolSnapshot" ToolTip="Snapshot — Drag area to copy as image to clipboard"
                                     Style="{StaticResource RibbonToolButtonStyle}" Padding="6,4" Margin="2,0,0,0" Tag="Snapshot" Click="BtnTool_Click"/>
+                            <Button x:Name="BtnStampsDraw" Content="🏷 Stamps" ToolTip="Insert a saved handwriting stamp or signature"
+                                    Style="{StaticResource RibbonToolButtonStyle}" Padding="6,4" Margin="2,0,0,0" Click="BtnStamps_Click"/>
 
                             <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="6,0"/>
 
@@ -199,22 +203,27 @@
 
                     <!-- INSERT RIBBON -->
                     <StackPanel x:Name="RibbonInsert" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
-                        <Button Content="📄 Insert PDF" Style="{StaticResource OneNotePurpleOutlineButtonStyle}"
+                        <Button x:Name="BtnInsertPdfTab" Content="📄 Insert PDF" Style="{StaticResource OneNotePurpleOutlineButtonStyle}"
                                 Padding="11,5" Click="BtnInsertPdf_Click"/>
                         <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
-                        <Button Content="T Text Note" Style="{StaticResource RibbonToolButtonStyle}" Tag="Text" Click="BtnTool_Click"/>
-                        <Button Content="🖼 Image..." ToolTip="Insert image from file (or press Ctrl+V)" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertImage_Click"/>
-                        <Button Content="∑ Equation" ToolTip="Insert math equation box" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertEquation_Click"/>
-                        <Button Content="🔗 Link..." ToolTip="Insert website or internal page link" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertLink_Click"/>
+                        <Button x:Name="BtnInsertTextNote" Content="T Text Note" Style="{StaticResource RibbonToolButtonStyle}" Tag="Text" Click="BtnTool_Click"/>
+                        <Button x:Name="BtnInsertImage" Content="🖼 Image..." ToolTip="Insert image from file (or press Ctrl+V)" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertImage_Click"/>
+                        <Button x:Name="BtnInsertMedia" Content="🎬 Media..." ToolTip="Insert a local video or audio file" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertMedia_Click"/>
+                        <Button x:Name="BtnInsertYouTube" Content="▶ YouTube..." ToolTip="Insert a YouTube video card &amp; open External Video Viewer" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertYouTube_Click"/>
+                        <Button x:Name="BtnInsertEquation" Content="∑ Equation" ToolTip="Insert math equation box" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertEquation_Click"/>
+                        <Button x:Name="BtnInsertLink" Content="🔗 Link..." ToolTip="Insert website or internal page link" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertLink_Click"/>
+                        <Button x:Name="BtnInsertDateTime" Content="🕒 Date/Time" ToolTip="Insert current date &amp; time stamp (right-click to update)" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertDateTime_Click"/>
+                        <Button x:Name="BtnInsertStamps" Content="🏷 Stamps" ToolTip="Insert a saved handwriting stamp or signature" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnStamps_Click"/>
+                        <Button x:Name="BtnInsertSpaceTab" Content="↕ Space" ToolTip="Insert Space — Drag down to move content down (Hold Shift to split a PDF page)" Style="{StaticResource RibbonToolButtonStyle}" Tag="InsertSpace" Click="BtnTool_Click"/>
                         <Button x:Name="BtnInsertEmoji" Content="😊 Emoji" ToolTip="Insert emoji" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertEmoji_Click"/>
                         <Button x:Name="BtnInsertSnapshot" Content="📷 Snapshot" ToolTip="Copy canvas area as image to clipboard" Style="{StaticResource RibbonToolButtonStyle}" Tag="Snapshot" Click="BtnTool_Click"/>
                         <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
-                        <Button Content="☑ To-Do List" ToolTip="Insert an interactive checklist on the page" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertTodoList_Click"/>
-                        <Button Content="⏱ Stopwatch" ToolTip="Insert a movable, scalable, pinnable stopwatch" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertStopwatch_Click"/>
+                        <Button x:Name="BtnInsertTodo" Content="☑ To-Do List" ToolTip="Insert an interactive checklist on the page" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertTodoList_Click"/>
+                        <Button x:Name="BtnInsertStopwatch" Content="⏱ Stopwatch" ToolTip="Insert a movable, scalable, pinnable stopwatch" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnInsertStopwatch_Click"/>
                         <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
-                        <Button Content="+ Page" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnAddPage_Click"/>
-                        <Button Content="+ Section" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnAddSection_Click"/>
-                        <Button Content="+ Notebook" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnAddNotebook_Click"/>
+                        <Button x:Name="BtnInsertPage" Content="+ Page" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnAddPage_Click"/>
+                        <Button x:Name="BtnInsertSection" Content="+ Section" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnAddSection_Click"/>
+                        <Button x:Name="BtnInsertNotebook" Content="+ Notebook" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnAddNotebook_Click"/>
                     </StackPanel>
 
                     <!-- HOME RIBBON -->
@@ -228,32 +237,32 @@
                             <Button x:Name="BtnHomeFormatPainter" ToolTip="Format Painter (click to apply once, double-click to lock until clicked again)" Style="{StaticResource RibbonToolButtonStyle}" Padding="7,4" Click="BtnFormatPainter_Click"/>
                         </StackPanel>
                         <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
-                        <Button Content="↶ Undo" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnUndo_Click"/>
-                        <Button Content="↷ Redo" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnRedo_Click"/>
+                        <Button x:Name="BtnHomeUndo" Content="↶ Undo" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnUndo_Click"/>
+                        <Button x:Name="BtnHomeRedo" Content="↷ Redo" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnRedo_Click"/>
                         <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
-                        <Button Content="T Type Text" Style="{StaticResource RibbonToolButtonStyle}" Tag="Text" Click="BtnTool_Click"/>
-                        <Button Content="✎ Pen" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnSwitchToDraw_Click"/>
+                        <Button x:Name="BtnHomeTypeText" Content="T Type Text" Style="{StaticResource RibbonToolButtonStyle}" Tag="Text" Click="BtnTool_Click"/>
+                        <Button x:Name="BtnHomePen" Content="✎ Pen" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnSwitchToDraw_Click"/>
                         <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
-                        <Button Content="+ Add Page" Style="{StaticResource OneNotePurpleOutlineButtonStyle}" Click="BtnAddPage_Click"/>
+                        <Button x:Name="BtnHomeAddPage" Content="+ Add Page" Style="{StaticResource OneNotePurpleOutlineButtonStyle}" Click="BtnAddPage_Click"/>
                         <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
-                        <Button Content="Import..." ToolTip="Import a BetterNotes (.notes) or OneNote (.one, .onepkg) file"
+                        <Button x:Name="BtnHomeImport" Content="Import..." ToolTip="Import a BetterNotes (.notes) or OneNote (.one, .onepkg) file"
                                 Style="{StaticResource RibbonToolButtonStyle}" Click="BtnImport_Click"/>
-                        <Button Content="Export..." ToolTip="Export a page, section, or notebook as PDF, .notes, or OneNote (.one)"
+                        <Button x:Name="BtnHomeExport" Content="Export..." ToolTip="Export a page, section, or notebook as PDF, SVG, .notes, or OneNote (.one)"
                                 Style="{StaticResource RibbonToolButtonStyle}" Margin="4,0,0,0" Click="BtnExport_Click"/>
                     </StackPanel>
 
                     <!-- VIEW RIBBON -->
                     <StackPanel x:Name="RibbonView" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
-                        <Button Content="⤢ Full Page View" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnToggleFullPage_Click"/>
-                        <Button Content="☰ Toggle Navigation Panes" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnToggleSidebar_Click"/>
+                        <Button x:Name="BtnViewFullPage" Content="⤢ Full Page View" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnToggleFullPage_Click"/>
+                        <Button x:Name="BtnViewTogglePanes" Content="☰ Toggle Navigation Panes" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnToggleSidebar_Click"/>
                         <Button x:Name="BtnLayoutSwitcher" Content="⊞ Layout ⌄" ToolTip="Switch sidebar and section tab layout" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnLayoutSwitcher_Click"/>
                         <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
-                        <Button Content="Format Background ⌄" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnFormatBackground_Click"/>
+                        <Button x:Name="BtnViewFormatBg" Content="Format Background ⌄" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnFormatBackground_Click"/>
                         <Border Width="1" Height="22" Background="{DynamicResource BorderDark}" Margin="8,0"/>
-                        <Button Content="Zoom In (+)" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnZoomIn_Click"/>
-                        <Button Content="Zoom Out (−)" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnZoomOut_Click"/>
-                        <Button Content="Reset View (100%)" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnZoomReset_Click"/>
-                        <Button Content="Focus PDF" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnFocusPdf_Click"/>
+                        <Button x:Name="BtnViewZoomIn" Content="Zoom In (+)" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnZoomIn_Click"/>
+                        <Button x:Name="BtnViewZoomOut" Content="Zoom Out (−)" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnZoomOut_Click"/>
+                        <Button x:Name="BtnViewResetZoom" Content="Reset View (100%)" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnZoomReset_Click"/>
+                        <Button x:Name="BtnViewFocusPdf" Content="Focus PDF" Style="{StaticResource RibbonToolButtonStyle}" Click="BtnFocusPdf_Click"/>
                     </StackPanel>
 
                     <!-- CONTEXTUAL TEXT FORMATTING RIBBON (only visible when editing text) -->
@@ -313,10 +322,10 @@
                                     Style="{StaticResource RibbonToolButtonStyle}" Padding="6,3" FontSize="14"
                                     Click="BtnToggleSidebar_Click"/>
                             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                <Button Content="Open" ToolTip="Open a .notes notebook or import a OneNote (.one, .onepkg) file"
+                                <Button x:Name="BtnNavOpen" Content="Open" ToolTip="Open a .notes notebook or import a OneNote (.one, .onepkg) file"
                                         Style="{StaticResource RibbonToolButtonStyle}" FontSize="11" Padding="6,3"
                                         Foreground="{DynamicResource TextMutedDark}" Click="BtnOpenNotebook_Click"/>
-                                <Button Content="+ New" ToolTip="Create a new .notes notebook file"
+                                <Button x:Name="BtnNavNew" Content="+ New" ToolTip="Create a new .notes notebook file"
                                         Style="{StaticResource RibbonToolButtonStyle}" FontSize="11" Padding="6,3"
                                         Foreground="{DynamicResource TextMutedDark}" Click="BtnAddNotebook_Click"/>
                             </StackPanel>
@@ -330,7 +339,7 @@
                         <!-- Bottom Footer: + New Section & Settings (matching screenshot) -->
                         <Border Grid.Row="2" BorderBrush="{DynamicResource BorderDark}" BorderThickness="0,1,0,0" Padding="4,4">
                             <StackPanel>
-                                <Button Content="+  New Section" Style="{StaticResource SidebarFooterButtonStyle}" Click="BtnAddSection_Click"/>
+                                <Button x:Name="BtnNavNewSection" Content="+  New Section" Style="{StaticResource SidebarFooterButtonStyle}" Click="BtnAddSection_Click"/>
                                 <Border Height="1" Background="{DynamicResource BorderDark}" Margin="6,3"/>
                                 <Button x:Name="BtnSettings" Style="{StaticResource SidebarFooterButtonStyle}" Click="BtnSettings_Click"/>
                             </StackPanel>

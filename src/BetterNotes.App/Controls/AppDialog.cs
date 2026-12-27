@@ -356,4 +356,77 @@ public sealed class AppDialog : Window
         btn.Template = template;
         return btn;
     }
+
+    public static string? PromptText(Window? owner, string title, string prompt, string defaultValue = "")
+    {
+        var win = new Window
+        {
+            Owner = owner,
+            Title = title,
+            Width = 420,
+            SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = owner != null ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen,
+            ResizeMode = ResizeMode.NoResize,
+            ShowInTaskbar = false
+        };
+        win.SetResourceReference(BackgroundProperty, "BgCardDark");
+        win.SetResourceReference(ForegroundProperty, "TextPrimaryDark");
+
+        var stack = new StackPanel { Margin = new Thickness(18) };
+        var lbl = new TextBlock
+        {
+            Text = prompt,
+            FontSize = 13,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        lbl.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryDark");
+        stack.Children.Add(lbl);
+
+        var tb = new TextBox
+        {
+            Text = defaultValue,
+            Padding = new Thickness(8, 6, 8, 6),
+            FontSize = 13,
+            Margin = new Thickness(0, 0, 0, 14)
+        };
+        tb.SetResourceReference(Control.BackgroundProperty, "BgInputDark");
+        tb.SetResourceReference(Control.ForegroundProperty, "TextPrimaryDark");
+        tb.SetResourceReference(Control.BorderBrushProperty, "BorderDark");
+        stack.Children.Add(tb);
+
+        string? result = null;
+        var btnRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        var btnCancel = new Button
+        {
+            Content = "Cancel",
+            Style = (Style)Application.Current.FindResource("RibbonToolButtonStyle"),
+            Padding = new Thickness(14, 6, 14, 6),
+            Margin = new Thickness(0, 0, 8, 0),
+            IsCancel = true
+        };
+        btnCancel.Click += (_, _) => win.Close();
+
+        var btnOk = new Button
+        {
+            Content = "OK",
+            Style = (Style)Application.Current.FindResource("OneNotePurpleOutlineButtonStyle"),
+            Padding = new Thickness(18, 6, 18, 6),
+            IsDefault = true
+        };
+        btnOk.Click += (_, _) =>
+        {
+            result = tb.Text;
+            win.Close();
+        };
+        btnRow.Children.Add(btnCancel);
+        btnRow.Children.Add(btnOk);
+        stack.Children.Add(btnRow);
+
+        win.Content = stack;
+        win.Loaded += (_, _) => { tb.Focus(); tb.SelectAll(); };
+        BetterNotes.App.Services.AppLocalization.TranslateVisualTree(win);
+        win.ShowDialog();
+        return result;
+    }
 }

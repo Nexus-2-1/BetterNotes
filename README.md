@@ -12,8 +12,8 @@ Grab the latest version from **[Releases](https://github.com/Nexus-2-1/BetterNot
 
 | Version | Best for | Download |
 |---|---|---|
-| **Windows Installer** *(Recommended)* | Everyday use — adds Start Menu shortcut, `.notes` file association, and automatic in-place updates | [BetterNotes-v1.2.0-Setup.exe](https://github.com/Nexus-2-1/BetterNotes/releases/latest) |
-| **Portable** | USB drives or trying without installing — just double-click and run | [BetterNotes-v1.2.0-Portable.exe](https://github.com/Nexus-2-1/BetterNotes/releases/latest) |
+| **Windows Installer** *(Recommended)* | Everyday use — adds Start Menu shortcut, `.notes` file association, and automatic in-place updates | [BetterNotes-v1.3.0-Setup.exe](https://github.com/Nexus-2-1/BetterNotes/releases/latest) |
+| **Portable** | USB drives or trying without installing — just double-click and run | [BetterNotes-v1.3.0-Portable.exe](https://github.com/Nexus-2-1/BetterNotes/releases/latest) |
 
 > **Automatic Updates:** BetterNotes checks GitHub for new releases and asks before downloading, upgrading your installed copy seamlessly in place.
 
@@ -61,12 +61,17 @@ To compile the Windows installer, build `installer\BetterNotes.iss` with [Inno S
 
 ---
 
-## What's New in v1.2.0
+## What's New in v1.3.0
 
-- **All-New Single-File Cloud Sync** — Notebooks stay in one portable `.notes` file while syncing smoothly across devices via OneDrive — with minimal upload traffic, automatic conflict recovery, and zero cloud folder clutter.
-- **Multi-Device Live Sync** — Edit the same notebook or page on multiple PCs at once without losing strokes, notes, images, or To-Do list checkboxes.
-- **Safer Cloud & Version Handling** — BetterNotes warns you if a OneDrive notebook is set to cloud-only ("Files On-Demand") and safely opens newer-format notebooks in read-only mode so your data stays protected.
-- **Complete Exports** — Exporting a page, section, or notebook (`.notes`, PDF, or OneNote) now always includes all of your latest changes, even before they finish syncing.
+- **16 Languages** — Switch BetterNotes live between English, German, French, Italian, Spanish, Portuguese, Dutch, Polish, Swedish, Norwegian, Danish, Finnish, Czech, Chinese (Simplified), Japanese, and Korean in Settings.
+- **Layers** — Organize notes across multiple layers from the collapsible Layers menu above the zoom bar — add, reorder, rename, hide/show, and adjust layer opacity, with PDFs automatically placed on their own layer and per-tool layer scope for Selection and Eraser.
+- **A4 Page Layout** — Choose between Infinite canvas, A4 Portrait, and A4 Landscape with paper backgrounds clipped neatly inside each A4 sheet and exact 1:1 A4 PDF export.
+- **Insert Space Tool** — Drag down or up anywhere on a page to shift notes, shapes, widgets, and PDFs cleanly (snaps between PDF pages by default, or hold `Shift` to split a PDF page).
+- **Image OCR (Search & Copy Text)** — Search text inside embedded images and drag-select or right-click to copy text straight from photos and screenshots.
+- **Video, Audio & YouTube** — Embed local video and audio files directly in your notebook or insert YouTube videos with inline playback and fullscreen support.
+- **Saved Handwriting Stamps & Live Date/Time Stamps** — Save signatures or frequently used drawings as reusable stamps, and insert formatted Date/Time stamps with optional live auto-update.
+- **Graph Axis Labels & SVG Export** — Automatically prompt to add axis names, units, and numbered ticks after drawing XY/XYZ graphs, and export pages, sections, or notebooks as crisp `.svg` files.
+- **Bug Fixes & Polish** — Fixed stopwatch time jumps during cloud sync, improved theme-matched dropdowns, and refined UI responsiveness.
 
 ---
 

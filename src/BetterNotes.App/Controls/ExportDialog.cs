@@ -39,6 +39,7 @@ public sealed class ExportDialog : Window
     private Button _btnScopeSection = null!;
     private Button _btnScopeNotebook = null!;
     private Button _btnFormatPdf = null!;
+    private Button _btnFormatSvg = null!;
     private Button _btnFormatNotes = null!;
     private Button _btnFormatOneNote = null!;
     private CheckBox _chkToc = null!;
@@ -195,23 +196,28 @@ public sealed class ExportDialog : Window
         scopeGrid.Children.Add(_btnScopeNotebook);
         body.Children.Add(scopeGrid);
 
-        // 2. Format selector (.pdf vs .notes vs .one)
+        // 2. Format selector (.pdf vs .svg vs .notes vs .one)
         body.Children.Add(CreateSectionLabel("2. Export format"));
         var formatGrid = new Grid { Margin = new Thickness(0, 0, 0, 12) };
         formatGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        formatGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+        formatGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
         formatGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        formatGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+        formatGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+        formatGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        formatGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
         formatGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         _btnFormatPdf = CreateFormatButton("PDF (.pdf)", ExportFormat.Pdf);
+        _btnFormatSvg = CreateFormatButton("SVG (.svg)", ExportFormat.Svg);
         _btnFormatNotes = CreateFormatButton("BetterNotes (.notes)", ExportFormat.Notes);
         _btnFormatOneNote = CreateFormatButton("OneNote (.one)", ExportFormat.OneNote);
 
         Grid.SetColumn(_btnFormatPdf, 0);
-        Grid.SetColumn(_btnFormatNotes, 2);
-        Grid.SetColumn(_btnFormatOneNote, 4);
+        Grid.SetColumn(_btnFormatSvg, 2);
+        Grid.SetColumn(_btnFormatNotes, 4);
+        Grid.SetColumn(_btnFormatOneNote, 6);
         formatGrid.Children.Add(_btnFormatPdf);
+        formatGrid.Children.Add(_btnFormatSvg);
         formatGrid.Children.Add(_btnFormatNotes);
         formatGrid.Children.Add(_btnFormatOneNote);
         body.Children.Add(formatGrid);
@@ -424,6 +430,7 @@ public sealed class ExportDialog : Window
         _btnFormatOneNote.Content = _scope == ExportScope.Notebook ? "OneNote (.onepkg)" : "OneNote (.one)";
 
         _btnFormatPdf.Style = _format == ExportFormat.Pdf ? activeStyle : normalStyle;
+        _btnFormatSvg.Style = _format == ExportFormat.Svg ? activeStyle : normalStyle;
         _btnFormatNotes.Style = _format == ExportFormat.Notes ? activeStyle : normalStyle;
         _btnFormatOneNote.Style = _format == ExportFormat.OneNote ? activeStyle : normalStyle;
 
@@ -620,6 +627,7 @@ public sealed class ExportDialog : Window
             _btnExport.Content = _format switch
             {
                 ExportFormat.Pdf => "Export PDF...",
+                ExportFormat.Svg => "Export SVG...",
                 ExportFormat.OneNote => "Export .one...",
                 _ => "Export .notes..."
             };
@@ -639,6 +647,7 @@ public sealed class ExportDialog : Window
         _btnExport.Content = _format switch
         {
             ExportFormat.Pdf => "Export PDF...",
+            ExportFormat.Svg => "Export SVG...",
             ExportFormat.OneNote => _scope == ExportScope.Notebook ? "Export .onepkg..." : "Export .one...",
             _ => "Export .notes..."
         };
@@ -709,12 +718,14 @@ public sealed class ExportDialog : Window
         string ext = _format switch
         {
             ExportFormat.Pdf => ".pdf",
+            ExportFormat.Svg => ".svg",
             ExportFormat.OneNote => isOneNoteNotebookPkg ? ".onepkg" : ".one",
             _ => ".notes"
         };
         string filter = _format switch
         {
             ExportFormat.Pdf => "PDF Document (*.pdf)|*.pdf",
+            ExportFormat.Svg => "Scalable Vector Graphics (*.svg)|*.svg",
             ExportFormat.OneNote => isOneNoteNotebookPkg
                 ? "OneNote Notebook Package (*.onepkg)|*.onepkg"
                 : "OneNote Section (*.one)|*.one",
@@ -727,6 +738,7 @@ public sealed class ExportDialog : Window
             Title = _format switch
             {
                 ExportFormat.Pdf => "Export as PDF",
+                ExportFormat.Svg => "Export as SVG",
                 ExportFormat.OneNote => isOneNoteNotebookPkg
                     ? "Export as OneNote Notebook Package (.onepkg)"
                     : "Export as OneNote Section (.one)",
@@ -777,6 +789,11 @@ public sealed class ExportDialog : Window
                 {
                     _repository.ExportToNotesFile(request, outputPath, progress);
                 }
+                else if (request.Format == ExportFormat.Svg)
+                {
+                    var svgExporter = new SvgExportService();
+                    (exportedNotePages, exportedPdfPages) = svgExporter.ExportToSvg(_repository, request, outputPath, progress);
+                }
                 else if (request.Format == ExportFormat.OneNote)
                 {
                     var oneExporter = new OneNoteExportService();
@@ -795,6 +812,7 @@ public sealed class ExportDialog : Window
             string summary = request.Format switch
             {
                 ExportFormat.Pdf => $"Exported {exportedNotePages} note page(s){skippedNote} into a {exportedPdfPages}-page PDF:\n\n{outputPath}",
+                ExportFormat.Svg => $"Exported {exportedNotePages} page(s) to SVG:\n\n{outputPath}",
                 ExportFormat.OneNote => $"Exported {exportedNotePages} note page(s) to OneNote section:\n\n{outputPath}",
                 _ => $"Exported {request.TotalSelectedPages} note page(s) to:\n\n{outputPath}"
             };

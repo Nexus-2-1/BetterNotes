@@ -65,7 +65,22 @@ public enum CanvasTool
     SelectText = 6,
     Shape = 7,
     LaserPointer = 8,
-    Snapshot = 9
+    Snapshot = 9,
+    InsertSpace = 10
+}
+
+public enum PageLayoutMode
+{
+    Infinite = 0,
+    A4Portrait = 1,
+    A4Landscape = 2
+}
+
+public enum MediaItemKind
+{
+    Video = 0,
+    Audio = 1,
+    YouTube = 2
 }
 
 public enum CanvasShapeKind
@@ -160,6 +175,12 @@ public sealed class InkStroke
     public InkToolKind Tool { get; set; } = InkToolKind.Pen;
     public StrokeLineStyle LineStyle { get; set; } = StrokeLineStyle.Solid;
     public CanvasShapeKind ShapeKind { get; set; } = CanvasShapeKind.None;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? GraphGroupId { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? GraphLabelsJson { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LayerId { get; set; }
     public uint ColorArgb { get; set; } = 0xFF1E293B;
     public uint FillColorArgb { get; set; } = 0x00000000;
     public double BaseWidth { get; set; } = 2.6;
@@ -258,10 +279,16 @@ public sealed class PdfPageMetric
     public double TopOffsetWorld { get; set; }
     public double WidthWorld { get; set; }
     public double HeightWorld { get; set; }
+    /// <summary>Normalized vertical crop start [0..1] when a PDF page is split horizontally by Insert Space.</summary>
+    public double CropTopFraction { get; set; } = 0.0;
+    /// <summary>Normalized vertical crop end [0..1] when a PDF page is split horizontally by Insert Space.</summary>
+    public double CropBottomFraction { get; set; } = 1.0;
 }
 
 public sealed class PdfPlacement
 {
+    public const double CollapsedHeaderHeightWorld = 40.0;
+
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string FilePath { get; set; } = string.Empty;
     /// <summary>
@@ -274,6 +301,9 @@ public sealed class PdfPlacement
     public double OriginY { get; set; }
     public double Scale { get; set; } = 1.0;
     public double PageGap { get; set; } = 28.0;
+    public bool IsCollapsed { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LayerId { get; set; }
     public List<PdfPageMetric> Pages { get; set; } = [];
 
     private int _cachedMaxWidthCount = -1;
@@ -354,11 +384,25 @@ public sealed class PdfPlacement
         }
 
         var last = Pages[^1];
+        if (IsCollapsed)
+        {
+            return new WorldRect(OriginX, OriginY, OriginX + Math.Max(320.0, _cachedMaxWidth), OriginY + CollapsedHeaderHeightWorld);
+        }
         return new WorldRect(
             OriginX,
             OriginY,
             OriginX + _cachedMaxWidth,
             OriginY + last.TopOffsetWorld + last.HeightWorld);
+    }
+
+    public WorldRect GetCollapseToggleRect()
+    {
+        double w = Pages.Count > 0 ? Math.Max(320.0, Pages.Max(p => p.WidthWorld)) : 320.0;
+        if (IsCollapsed)
+        {
+            return new WorldRect(OriginX, OriginY, OriginX + w, OriginY + CollapsedHeaderHeightWorld);
+        }
+        return new WorldRect(OriginX, OriginY - 28.0, OriginX + w, OriginY - 2.0);
     }
 
     /// <summary>
@@ -567,10 +611,48 @@ public sealed class TextNote
     public double BorderThickness { get; set; } = 1.4;
     public double CornerRadius { get; set; } = 4.0;
     public double RotationDegrees { get; set; }
+    public bool IsDateTimeStamp { get; set; }
+    public string? DateTimeFormat { get; set; }
+    public bool AutoUpdateDateTime { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? GraphGroupId { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LayerId { get; set; }
     public List<RichTextParagraph> Paragraphs { get; set; } = [];
 
     [JsonIgnore]
     public WorldRect Bounds => WorldRect.FromRotatedXYWH(X, Y, Width, Height, RotationDegrees);
+
+    /// <summary>
+    /// Replaces the text while strictly preserving paragraph alignment, font family, font size,
+    /// colour, highlight, bold, italic, underline, strikethrough, and script formatting.
+    /// </summary>
+    public void SetPlainTextPreservingStyle(string newText)
+    {
+        Text = newText ?? string.Empty;
+        if (Paragraphs.Count == 0)
+        {
+            return;
+        }
+
+        var firstPara = Paragraphs[0];
+        RichTextRun templateRun = firstPara.Runs.Count > 0
+            ? firstPara.Runs[0].Clone()
+            : new RichTextRun
+            {
+                FontFamily = string.IsNullOrWhiteSpace(FontFamily) ? "Calibri" : FontFamily,
+                FontSize = FontSize > 0 ? FontSize : 16.0,
+                ColorArgb = ColorArgb == 0 ? 0xFF1E293B : ColorArgb
+            };
+        templateRun.Text = Text;
+
+        firstPara.Runs.Clear();
+        firstPara.Runs.Add(templateRun);
+        if (Paragraphs.Count > 1)
+        {
+            Paragraphs.RemoveRange(1, Paragraphs.Count - 1);
+        }
+    }
 
     /// <summary>
     /// Returns structured rich-text paragraphs, falling back cleanly to plain Text for legacy notes.
@@ -621,6 +703,8 @@ public sealed class ImagePlacement
     public double Height { get; set; } = 240.0;
     public double OriginalWidth { get; set; } = 320.0;
     public double OriginalHeight { get; set; } = 240.0;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LayerId { get; set; }
     public double RotationDegrees { get; set; }
 
     [JsonIgnore]
@@ -639,6 +723,8 @@ public sealed class EquationNote
     public uint ColorArgb { get; set; } = 0xFF1E293B;
     public uint BackgroundColorArgb { get; set; }
     public uint BorderColorArgb { get; set; } = 0x4494A3B8;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LayerId { get; set; }
     public double RotationDegrees { get; set; }
 
     [JsonIgnore]
@@ -670,6 +756,8 @@ public sealed class CanvasLink
     public bool TargetIsExactViewport { get; set; }
     public int? TargetPdfPageIndex { get; set; }
     public uint ColorArgb { get; set; } = 0xFF2563EB;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? LayerId { get; set; }
     public double RotationDegrees { get; set; }
 
     [JsonIgnore]
@@ -692,10 +780,10 @@ public sealed class CanvasTodoList
     public double Width { get; set; } = 280.0;
     public double Height { get; set; } = 240.0;
     public bool IsPinned { get; set; }
+    public double ContentScale { get; set; } = 1.0;
     public double PinnedScreenX { get; set; } = 28.0;
     public double PinnedScreenY { get; set; } = 88.0;
     public double PinnedScale { get; set; } = 1.0;
-    public double ContentScale { get; set; } = 1.0;
     public List<TodoListItem> Items { get; set; } = [];
 }
 
@@ -716,14 +804,32 @@ public sealed class CanvasStopwatch
     public double Width { get; set; } = 236.0;
     public double Height { get; set; } = 126.0;
     public bool IsPinned { get; set; }
+    public double ContentScale { get; set; } = 1.0;
     public double PinnedScreenX { get; set; } = 28.0;
     public double PinnedScreenY { get; set; } = 88.0;
     public double PinnedScale { get; set; } = 1.0;
-    public double ContentScale { get; set; } = 1.0;
     public long ElapsedMs { get; set; }
     public bool IsRunning { get; set; }
     public long RunStartUtcTicks { get; set; }
     public List<StopwatchRound> Rounds { get; set; } = [];
+
+    /// <summary>
+    /// Computes the true current elapsed time without mutating <see cref="ElapsedMs"/>.
+    /// While running, <see cref="ElapsedMs"/> always stays the frozen base accumulated BEFORE
+    /// <see cref="RunStartUtcTicks"/>, so page reloads and multi-device sync never double-count time.
+    /// </summary>
+    public long GetEffectiveElapsedMs(long? utcNowTicks = null)
+    {
+        long baseMs = Math.Max(0L, ElapsedMs);
+        if (!IsRunning || RunStartUtcTicks <= 0)
+        {
+            return baseMs;
+        }
+
+        long now = utcNowTicks ?? DateTime.UtcNow.Ticks;
+        long deltaMs = (long)TimeSpan.FromTicks(Math.Max(0L, now - RunStartUtcTicks)).TotalMilliseconds;
+        return Math.Clamp(baseMs + deltaMs, 0L, BetterNotes.Core.Canvas.StopwatchTimeParser.MaxElapsedMs);
+    }
 }
 
 public sealed class CanvasStopwatchResult
@@ -735,22 +841,82 @@ public sealed class CanvasStopwatchResult
     public double Width { get; set; } = 270.0;
     public double Height { get; set; } = 190.0;
     public bool IsPinned { get; set; }
+    public double ContentScale { get; set; } = 1.0;
     public double PinnedScreenX { get; set; } = 28.0;
     public double PinnedScreenY { get; set; } = 88.0;
     public double PinnedScale { get; set; } = 1.0;
-    public double ContentScale { get; set; } = 1.0;
     public long TotalElapsedMs { get; set; }
     public DateTime RecordedAtUtc { get; set; } = DateTime.UtcNow;
     public List<StopwatchRound> Rounds { get; set; } = [];
 }
 
+public sealed class CanvasMediaItem
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public MediaItemKind Kind { get; set; } = MediaItemKind.Video;
+    public string Title { get; set; } = "Media";
+    public string? EmbeddedAssetId { get; set; }
+    public string FileName { get; set; } = string.Empty;
+    public string SourceUrl { get; set; } = string.Empty;
+    public string? YouTubeVideoId { get; set; }
+    public double X { get; set; } = 160.0;
+    public double Y { get; set; } = 160.0;
+    public double Width { get; set; } = 420.0;
+    public double Height { get; set; } = 270.0;
+    public bool IsPinned { get; set; }
+    public double ContentScale { get; set; } = 1.0;
+    public double PinnedScreenX { get; set; } = 28.0;
+    public double PinnedScreenY { get; set; } = 88.0;
+    public double PinnedScale { get; set; } = 1.0;
+
+    [JsonIgnore]
+    public WorldRect Bounds => new(X, Y, X + Width, Y + Height);
+}
+
+public sealed class SavedStamp
+{
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string Name { get; set; } = "Stamp";
+    public double Width { get; set; } = 120.0;
+    public double Height { get; set; } = 60.0;
+    public List<InkStroke> Strokes { get; set; } = [];
+    public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+public sealed class CanvasLayer
+{
+    public const string DefaultLayerId = "layer_default";
+
+    public string Id { get; set; } = Guid.NewGuid().ToString("N");
+    public string Name { get; set; } = "Layer 1";
+    public bool IsVisible { get; set; } = true;
+    public double Opacity { get; set; } = 1.0;
+    public bool IsPdfLayer { get; set; }
+
+    public CanvasLayer Clone() => new()
+    {
+        Id = Id,
+        Name = Name,
+        IsVisible = IsVisible,
+        Opacity = Math.Clamp(Opacity, 0.0, 1.0),
+        IsPdfLayer = IsPdfLayer
+    };
+}
+
 public sealed class PageDocument
 {
+    public const double A4PortraitWidthWorld = 794.0;   // 210mm @ 96 DPI
+    public const double A4PortraitHeightWorld = 1123.0; // 297mm @ 96 DPI
+    public const double A4SheetGapWorld = 32.0;
+    public const double A4DefaultOriginX = 40.0;
+    public const double A4DefaultOriginY = 96.0;
+
     public string PageId { get; set; } = string.Empty;
     public double CameraPanX { get; set; } = 0.0;
     public double CameraPanY { get; set; } = 0.0;
     public double CameraZoom { get; set; } = 1.0;
     public PaperBackground Background { get; set; } = PaperBackground.Blank;
+    public PageLayoutMode PageLayout { get; set; } = PageLayoutMode.Infinite;
     public double BackgroundSpacing { get; set; } = 28.0;
     public uint BackgroundLineColorArgb { get; set; } = 0xFF93C5FDu;
     public uint PagePaperColorArgb { get; set; } = 0xFFFFFFFFu;
@@ -763,6 +929,142 @@ public sealed class PageDocument
     public List<CanvasTodoList> TodoLists { get; set; } = [];
     public List<CanvasStopwatch> Stopwatches { get; set; } = [];
     public List<CanvasStopwatchResult> StopwatchResults { get; set; } = [];
+    public List<CanvasMediaItem> MediaItems { get; set; } = [];
+    public List<CanvasLayer> Layers { get; set; } = [];
+    public string ActiveLayerId { get; set; } = CanvasLayer.DefaultLayerId;
+
+    public void EnsureDefaultLayer()
+    {
+        // Always ensure at least one normal drawing layer exists
+        if (!Layers.Any(l => !l.IsPdfLayer))
+        {
+            Layers.Add(new CanvasLayer
+            {
+                Id = CanvasLayer.DefaultLayerId,
+                Name = "Layer 1",
+                IsVisible = true,
+                Opacity = 1.0,
+                IsPdfLayer = false
+            });
+        }
+
+        // Give every PDF printout its own dedicated layer (placed at the bottom beneath drawing layers by default)
+        int pdfInsertIdx = 0;
+        for (int i = 0; i < PdfPlacements.Count; i++)
+        {
+            var pdf = PdfPlacements[i];
+            if (string.IsNullOrWhiteSpace(pdf.LayerId) ||
+                !Layers.Any(l => string.Equals(l.Id, pdf.LayerId, StringComparison.Ordinal)))
+            {
+                string baseName = string.IsNullOrWhiteSpace(pdf.DisplayName)
+                    ? "PDF"
+                    : System.IO.Path.GetFileNameWithoutExtension(pdf.DisplayName);
+                if (string.IsNullOrWhiteSpace(baseName)) baseName = "PDF";
+                var pdfLayer = new CanvasLayer
+                {
+                    Id = $"layer_pdf_{pdf.Id}",
+                    Name = baseName,
+                    IsVisible = true,
+                    Opacity = 1.0,
+                    IsPdfLayer = true
+                };
+                Layers.Insert(Math.Min(pdfInsertIdx, Layers.Count), pdfLayer);
+                pdfInsertIdx++;
+                pdf.LayerId = pdfLayer.Id;
+            }
+        }
+
+        // Remove orphaned PDF layers whose PDF printout was deleted
+        Layers.RemoveAll(l =>
+            l.IsPdfLayer &&
+            !PdfPlacements.Any(p => string.Equals(p.LayerId, l.Id, StringComparison.Ordinal)));
+
+        if (string.IsNullOrWhiteSpace(ActiveLayerId) || !Layers.Any(l => string.Equals(l.Id, ActiveLayerId, StringComparison.Ordinal)))
+        {
+            ActiveLayerId = (Layers.FirstOrDefault(l => !l.IsPdfLayer) ?? Layers[0]).Id;
+        }
+    }
+
+    public string ResolveLayerId(string? itemLayerId)
+    {
+        EnsureDefaultLayer();
+        if (!string.IsNullOrWhiteSpace(itemLayerId) && Layers.Any(l => string.Equals(l.Id, itemLayerId, StringComparison.Ordinal)))
+        {
+            return itemLayerId;
+        }
+        return (Layers.FirstOrDefault(l => !l.IsPdfLayer) ?? Layers[0]).Id;
+    }
+
+    public CanvasLayer FindLayer(string? itemLayerId)
+    {
+        EnsureDefaultLayer();
+        if (!string.IsNullOrWhiteSpace(itemLayerId))
+        {
+            for (int i = 0; i < Layers.Count; i++)
+            {
+                if (string.Equals(Layers[i].Id, itemLayerId, StringComparison.Ordinal))
+                {
+                    return Layers[i];
+                }
+            }
+        }
+        return Layers.FirstOrDefault(l => !l.IsPdfLayer) ?? Layers[0];
+    }
+
+    public (double SheetWidth, double SheetHeight) GetA4SheetSize() => PageLayout switch
+    {
+        PageLayoutMode.A4Landscape => (A4PortraitHeightWorld, A4PortraitWidthWorld),
+        _ => (A4PortraitWidthWorld, A4PortraitHeightWorld)
+    };
+
+    /// <summary>
+    /// Computes the starting Y coordinate for A4 sheet frames.
+    /// If a PDF is inserted, A4 sheets begin strictly BELOW the bottom of all inserted PDFs.
+    /// </summary>
+    public double GetA4StartY()
+    {
+        double startY = A4DefaultOriginY;
+        foreach (var pdf in PdfPlacements)
+        {
+            var bounds = pdf.GetTotalBounds();
+            if (bounds.Bottom + A4SheetGapWorld > startY)
+            {
+                startY = bounds.Bottom + A4SheetGapWorld;
+            }
+        }
+        return startY;
+    }
+
+    /// <summary>
+    /// Returns the stacked A4 sheet rectangles covering all content below <see cref="GetA4StartY"/>
+    /// (plus at least 1 sheet, or up to <paramref name="minVisibleBottomY"/> while scrolling).
+    /// </summary>
+    public List<WorldRect> GetA4SheetRects(double minVisibleBottomY = 0.0)
+    {
+        var sheets = new List<WorldRect>();
+        if (PageLayout == PageLayoutMode.Infinite) return sheets;
+
+        var (w, h) = GetA4SheetSize();
+        double startX = A4DefaultOriginX;
+        double startY = GetA4StartY();
+
+        double maxContentY = startY + h;
+        foreach (var s in Strokes) if (s.Bounds.Bottom > maxContentY) maxContentY = s.Bounds.Bottom;
+        foreach (var t in TextNotes) if (t.Bounds.Bottom > maxContentY) maxContentY = t.Bounds.Bottom;
+        foreach (var img in Images) if (img.Bounds.Bottom > maxContentY) maxContentY = img.Bounds.Bottom;
+        foreach (var eq in Equations) if (eq.Bounds.Bottom > maxContentY) maxContentY = eq.Bounds.Bottom;
+        foreach (var lnk in Links) if (lnk.Bounds.Bottom > maxContentY) maxContentY = lnk.Bounds.Bottom;
+        if (minVisibleBottomY > maxContentY) maxContentY = minVisibleBottomY;
+
+        double stride = h + A4SheetGapWorld;
+        int count = Math.Clamp((int)Math.Ceiling((maxContentY - startY) / stride), 1, 200);
+        for (int i = 0; i < count; i++)
+        {
+            double y = startY + (i * stride);
+            sheets.Add(new WorldRect(startX, y, startX + w, y + h));
+        }
+        return sheets;
+    }
 
     /// <summary>
     /// Returns true when this page has at least one inserted PDF page AND every exportable object

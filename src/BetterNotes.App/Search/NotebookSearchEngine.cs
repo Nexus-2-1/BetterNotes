@@ -30,7 +30,8 @@ public sealed record OpenPageSnapshot(
     long UpdatedAtTicks,
     List<PdfPlacement> PdfPlacements,
     List<TextNote> TextNotes,
-    List<InkStroke> Strokes);
+    List<InkStroke> Strokes,
+    List<ImagePlacement>? Images = null);
 
 /// <summary>
 /// Immutable search request dispatched from the UI thread in O(1) (~0.01 ms).
@@ -278,7 +279,8 @@ public sealed class NotebookSearchEngine : IDisposable
             updatedAtTicks,
             doc.PdfPlacements.ToList(),
             doc.TextNotes.ToList(),
-            strokesCopy);
+            strokesCopy,
+            doc.Images.ToList());
     }
 
     // ==================== DEDICATED FOREGROUND SEARCH WORKER ====================
@@ -722,6 +724,11 @@ public sealed class NotebookSearchEngine : IDisposable
                 if (doc == null || IsStale(gen)) return;
 
                 string typedText = InkSearchHelpers.ExtractTypedNotesPlainText(doc);
+                string imgOcrText = ExtractImagesOcrText(doc.Images, () => IsStale(gen));
+                if (!string.IsNullOrWhiteSpace(imgOcrText))
+                {
+                    typedText = string.IsNullOrWhiteSpace(typedText) ? imgOcrText : $"{typedText}\n{imgOcrText}";
+                }
                 int typedHits = InkSearchHelpers.CountOccurrences(typedText, query);
 
                 int pdfHits = 0;
@@ -1062,14 +1069,67 @@ public sealed class NotebookSearchEngine : IDisposable
             all.AddRange(noteMatches);
         }
 
+        if (page.Images is { Count: > 0 })
+        {
+            for (int i = 0; i < page.Images.Count; i++)
+            {
+                if (shouldStop()) break;
+                var img = page.Images[i];
+                if (string.IsNullOrWhiteSpace(img.EmbeddedAssetId)) continue;
+                var bytes = CanvasRenderer.EmbeddedImageBytesResolver?.Invoke(img.EmbeddedAssetId);
+                var ocr = ImageOcrService.Shared.RecognizeSync(img.EmbeddedAssetId, bytes);
+                var phraseMatches = ImageOcrService.FindMatchingPhraseRects(img, ocr, query);
+                foreach (var group in phraseMatches)
+                {
+                    if (group.Count == 0) continue;
+                    double l = group.Min(x => x.Left);
+                    double t = group.Min(x => x.Top);
+                    double r = group.Max(x => x.Right);
+                    double b = group.Max(x => x.Bottom);
+                    typedTextHitCount++;
+                    all.Add(new PdfSearchMatch(
+                        PlacementId: img.Id,
+                        PageIndex: -1,
+                        CharStart: 0,
+                        CharLength: query.Length,
+                        HighlightRectsWorld: group,
+                        FocusBoundsWorld: new WorldRect(l, t, r, b)));
+                }
+            }
+        }
+
         SortMatchesByPosition(all);
         return all;
+    }
+
+    private static string ExtractImagesOcrText(IReadOnlyList<ImagePlacement>? images, Func<bool>? shouldStop = null)
+    {
+        if (images == null || images.Count == 0) return string.Empty;
+        var parts = new List<string>(images.Count);
+        for (int i = 0; i < images.Count; i++)
+        {
+            if (shouldStop?.Invoke() == true) break;
+            var img = images[i];
+            if (string.IsNullOrWhiteSpace(img.EmbeddedAssetId)) continue;
+            var bytes = CanvasRenderer.EmbeddedImageBytesResolver?.Invoke(img.EmbeddedAssetId);
+            var ocr = ImageOcrService.Shared.RecognizeSync(img.EmbeddedAssetId, bytes);
+            if (!string.IsNullOrWhiteSpace(ocr.FullText))
+            {
+                parts.Add(ocr.FullText);
+            }
+        }
+        return parts.Count == 0 ? string.Empty : string.Join("\n", parts);
     }
 
     private void SavePageSummaryForOpenPage(OpenPageSnapshot snap)
     {
         var tempDoc = new PageDocument { PageId = snap.PageId, TextNotes = snap.TextNotes };
         string typed = InkSearchHelpers.ExtractTypedNotesPlainText(tempDoc);
+        string imgOcr = ExtractImagesOcrText(snap.Images);
+        if (!string.IsNullOrWhiteSpace(imgOcr))
+        {
+            typed = string.IsNullOrWhiteSpace(typed) ? imgOcr : $"{typed}\n{imgOcr}";
+        }
         var pdfKeys = new List<string>(snap.PdfPlacements.Count);
         for (int i = 0; i < snap.PdfPlacements.Count; i++)
         {

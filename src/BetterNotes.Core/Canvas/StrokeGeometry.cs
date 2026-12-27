@@ -337,6 +337,7 @@ public static class StrokeGeometry
         {
             Tool = source.Tool,
             LineStyle = source.LineStyle,
+            LayerId = source.LayerId,
             ColorArgb = source.ColorArgb,
             BaseWidth = source.BaseWidth,
             Points = points

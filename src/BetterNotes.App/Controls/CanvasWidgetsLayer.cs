@@ -9,6 +9,7 @@ using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using BetterNotes.App.Theming;
+using BetterNotes.App.Services;
 using BetterNotes.Core.Canvas;
 using BetterNotes.Core.Models;
 
@@ -36,7 +37,8 @@ public sealed class CanvasWidgetsLayer : Canvas
     {
         TodoList,
         Stopwatch,
-        StopwatchResult
+        StopwatchResult,
+        MediaItem
     }
 
     private sealed record WidgetClipboardPayload(
@@ -59,7 +61,11 @@ public sealed class CanvasWidgetsLayer : Canvas
     private readonly Dictionary<string, Border> _todoCards = new();
     private readonly Dictionary<string, StopwatchCardState> _stopwatchCards = new();
     private readonly Dictionary<string, Border> _resultCards = new();
+    private readonly Dictionary<string, Border> _mediaCards = new();
+    private readonly Dictionary<string, Action> _mediaDisposersById = new();
     private readonly DispatcherTimer _tickTimer;
+
+    public Func<string, string, string?>? ResolveEmbeddedMediaPath { get; set; }
 
     private (WidgetKind Kind, string Id)? _selectedWidget;
     public bool HasSelectedWidget => _selectedWidget != null;
@@ -114,7 +120,20 @@ public sealed class CanvasWidgetsLayer : Canvas
         _document = doc;
         _camera = camera;
         RebuildAllWidgets();
+        AppLocalization.TranslateVisualTree(this);
         SyncLayout();
+    }
+
+    public void RefreshLocalization()
+    {
+        AppLocalization.TranslateVisualTree(this);
+        foreach (var st in _stopwatchCards.Values)
+        {
+            st.StartPauseButton.Content = st.IsRunning ? AppLocalization.T("widget.pause") : AppLocalization.T("widget.start");
+            st.RoundButton.Content = AppLocalization.T("widget.round");
+            st.ResetButton.Content = AppLocalization.T("widget.reset");
+            st.SaveResultButton.Content = AppLocalization.T("widget.save");
+        }
     }
 
     // ==================== WIDGET SELECTION, COPY, PASTE, DUPLICATE & DELETE ====================
@@ -162,6 +181,14 @@ public sealed class CanvasWidgetsLayer : Canvas
                 ApplyCardSelectionBorder(card, sel, m.IsPinned);
             }
         }
+        foreach (var m in _document.MediaItems)
+        {
+            if (_mediaCards.TryGetValue(m.Id, out var card))
+            {
+                bool sel = _selectedWidget is { Kind: WidgetKind.MediaItem } s && s.Id == m.Id;
+                ApplyCardSelectionBorder(card, sel, m.IsPinned);
+            }
+        }
     }
 
     private static void ApplyCardSelectionBorder(Border card, bool isSelected, bool isPinned)
@@ -203,6 +230,7 @@ public sealed class CanvasWidgetsLayer : Canvas
             WidgetKind.TodoList => _todoCards.GetValueOrDefault(sel.Id),
             WidgetKind.Stopwatch => _stopwatchCards.GetValueOrDefault(sel.Id)?.Card,
             WidgetKind.StopwatchResult => _resultCards.GetValueOrDefault(sel.Id),
+            WidgetKind.MediaItem => _mediaCards.GetValueOrDefault(sel.Id),
             _ => null
         };
         if (card != null)
@@ -253,7 +281,7 @@ public sealed class CanvasWidgetsLayer : Canvas
                 if (model == null) return false;
                 payload = new WidgetClipboardPayload(nameof(WidgetKind.Stopwatch), null, model, null);
                 var sb = new StringBuilder();
-                sb.AppendLine($"{(string.IsNullOrWhiteSpace(model.Title) ? "Stopwatch" : model.Title)}: {FormatElapsed(model.ElapsedMs)}");
+                sb.AppendLine($"{(string.IsNullOrWhiteSpace(model.Title) ? "Stopwatch" : model.Title)}: {FormatElapsed(model.GetEffectiveElapsedMs())}");
                 foreach (var r in model.Rounds)
                 {
                     sb.AppendLine($"- {r.Name}: +{FormatElapsed(r.LapMs)} ({FormatElapsed(r.TotalMs)})");
@@ -336,6 +364,15 @@ public sealed class CanvasWidgetsLayer : Canvas
                 if (model == null) return false;
                 _document.StopwatchResults.Remove(model);
                 if (_resultCards.Remove(model.Id, out var card)) Children.Remove(card);
+                break;
+            }
+            case WidgetKind.MediaItem:
+            {
+                var model = _document.MediaItems.FirstOrDefault(m => m.Id == sel.Id);
+                if (model == null) return false;
+                DisposeMediaItem(model.Id);
+                _document.MediaItems.Remove(model);
+                if (_mediaCards.Remove(model.Id, out var card)) Children.Remove(card);
                 break;
             }
             default:
@@ -535,7 +572,7 @@ public sealed class CanvasWidgetsLayer : Canvas
             PinnedScreenY = Math.Max(4.0, pinnedY),
             PinnedScale = src.PinnedScale,
             ContentScale = src.ContentScale,
-            ElapsedMs = src.ElapsedMs,
+            ElapsedMs = src.GetEffectiveElapsedMs(),
             IsRunning = false,
             RunStartUtcTicks = 0,
             Rounds = src.Rounds.Select(r => new StopwatchRound
@@ -577,18 +614,22 @@ public sealed class CanvasWidgetsLayer : Canvas
 
     public bool FlushRunningStopwatchesToModels()
     {
-        bool anyRunning = false;
+        bool mutatedLegacy = false;
         foreach (var st in _stopwatchCards.Values)
         {
-            if (st.IsRunning)
+            // While running, Model.ElapsedMs MUST remain the frozen base accumulated before Model.RunStartUtcTicks
+            // so auto-save, page switching, and multi-device sync NEVER double-count elapsed time!
+            // Only repair legacy running stopwatches that somehow lack RunStartUtcTicks.
+            if (st.IsRunning && st.Model.RunStartUtcTicks <= 0)
             {
-                anyRunning = true;
                 st.Model.ElapsedMs = st.CurrentElapsedMs;
+                st.Model.RunStartUtcTicks = DateTime.UtcNow.Ticks;
                 st.BaseElapsedMs = st.Model.ElapsedMs;
                 st.RunStartTimestamp = Stopwatch.GetTimestamp();
+                mutatedLegacy = true;
             }
         }
-        return anyRunning;
+        return mutatedLegacy;
     }
 
     public void AddTodoListAtViewportCenter()
@@ -809,6 +850,40 @@ public sealed class CanvasWidgetsLayer : Canvas
                 Panel.SetZIndex(card, 100);
             }
         }
+
+        foreach (var model in _document.MediaItems)
+        {
+            if (!_mediaCards.TryGetValue(model.Id, out var card)) continue;
+            card.Width = Math.Max(260.0, model.Width);
+            card.Height = Math.Max(model.Kind == MediaItemKind.Audio ? 110.0 : 200.0, model.Height);
+
+            if (model.IsPinned)
+            {
+                double pinnedScale = Math.Clamp(SafeScale(model.PinnedScale), 0.2, 4.0);
+                double clampedX = ActualWidth > 40
+                    ? Math.Clamp(model.PinnedScreenX, 4.0, Math.Max(4.0, ActualWidth - 48.0))
+                    : Math.Max(4.0, model.PinnedScreenX);
+                double clampedY = ActualHeight > 40
+                    ? Math.Clamp(model.PinnedScreenY, 4.0, Math.Max(4.0, ActualHeight - 40.0))
+                    : Math.Max(4.0, model.PinnedScreenY);
+                SetLeft(card, clampedX);
+                SetTop(card, clampedY);
+                card.RenderTransform = new ScaleTransform(pinnedScale, pinnedScale);
+                card.RenderTransformOrigin = new Point(0, 0);
+                Panel.SetZIndex(card, 200);
+            }
+            else
+            {
+                double contentScale = Math.Clamp(SafeScale(model.ContentScale), MinContentScale, MaxContentScale);
+                double effScale = zoom * contentScale;
+                var (sx, sy) = _camera.WorldToScreen(model.X, model.Y);
+                SetLeft(card, sx);
+                SetTop(card, sy);
+                card.RenderTransform = new ScaleTransform(effScale, effScale);
+                card.RenderTransformOrigin = new Point(0, 0);
+                Panel.SetZIndex(card, 100);
+            }
+        }
     }
 
     /// <summary>
@@ -838,12 +913,26 @@ public sealed class CanvasWidgetsLayer : Canvas
         return false;
     }
 
+    private void DisposeMediaItem(string id)
+    {
+        if (_mediaDisposersById.Remove(id, out var dispose))
+        {
+            try { dispose(); } catch { }
+        }
+    }
+
     private void RebuildAllWidgets()
     {
+        foreach (var dispose in _mediaDisposersById.Values)
+        {
+            try { dispose(); } catch { }
+        }
+        _mediaDisposersById.Clear();
         Children.Clear();
         _todoCards.Clear();
         _stopwatchCards.Clear();
         _resultCards.Clear();
+        _mediaCards.Clear();
 
         if (_document == null) return;
 
@@ -861,6 +950,515 @@ public sealed class CanvasWidgetsLayer : Canvas
         {
             CreateStopwatchResultCard(res);
         }
+
+        foreach (var media in _document.MediaItems)
+        {
+            CreateMediaCard(media);
+        }
+    }
+
+    public void AddMediaItemAtViewportCenter(CanvasMediaItem item)
+    {
+        if (_document == null || _camera == null) return;
+        var (cx, cy) = _camera.ScreenToWorld(Math.Max(140, ActualWidth * 0.5), Math.Max(120, ActualHeight * 0.45));
+        item.X = Math.Max(20, cx - (item.Width * 0.5));
+        item.Y = Math.Max(20, cy - (item.Height * 0.5));
+        _document.MediaItems.Add(item);
+        CreateMediaCard(item);
+        SelectWidget(WidgetKind.MediaItem, item.Id);
+        SyncLayout();
+        DocumentModified?.Invoke();
+    }
+
+    private void CreateMediaCard(CanvasMediaItem model)
+    {
+        var card = new Border
+        {
+            Width = Math.Max(260.0, model.Width),
+            Height = Math.Max(model.Kind == MediaItemKind.Audio ? 110.0 : 200.0, model.Height),
+            CornerRadius = new CornerRadius(12),
+            BorderThickness = new Thickness(1.25),
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                BlurRadius = 18,
+                ShadowDepth = 4,
+                Opacity = 0.24
+            }
+        };
+        card.SetResourceReference(Border.BackgroundProperty, "BgCardDark");
+        card.SetResourceReference(Border.BorderBrushProperty, model.IsPinned ? "OneNotePurpleBorder" : "BorderDark");
+        WireCardSelection(card, WidgetKind.MediaItem, model.Id);
+
+        var rootGrid = new Grid();
+        rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+        // Header bar (draggable)
+        var headerBorder = new Border
+        {
+            CornerRadius = new CornerRadius(11, 11, 0, 0),
+            Padding = new Thickness(10, 6, 8, 6),
+            Cursor = Cursors.SizeAll
+        };
+        headerBorder.SetResourceReference(Border.BackgroundProperty, "BgRibbon");
+
+        var headerDock = new DockPanel();
+        var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+        var btnClose = new Button
+        {
+            Content = "✕",
+            Width = 22,
+            Height = 22,
+            Padding = new Thickness(0),
+            FontSize = 11,
+            Style = (Style)Application.Current.FindResource("RibbonToolButtonStyle"),
+            ToolTip = "Remove"
+        };
+        btnClose.Click += (_, _) =>
+        {
+            if (_document != null)
+            {
+                DisposeMediaItem(model.Id);
+                _document.MediaItems.Remove(model);
+                if (_mediaCards.Remove(model.Id, out var c)) Children.Remove(c);
+                DocumentModified?.Invoke();
+            }
+        };
+        rightBtns.Children.Add(btnClose);
+        DockPanel.SetDock(rightBtns, Dock.Right);
+        headerDock.Children.Add(rightBtns);
+
+        string icon = model.Kind switch
+        {
+            MediaItemKind.YouTube => "▶",
+            MediaItemKind.Audio => "🎵",
+            _ => "🎬"
+        };
+        var titleLbl = new TextBlock
+        {
+            Text = $"{icon}  {(string.IsNullOrWhiteSpace(model.Title) ? model.FileName : model.Title)}",
+            FontSize = 12.5,
+            FontWeight = FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        titleLbl.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryDark");
+        headerDock.Children.Add(titleLbl);
+        headerBorder.Child = headerDock;
+        Grid.SetRow(headerBorder, 0);
+        rootGrid.Children.Add(headerBorder);
+
+        // Drag support on header
+        bool dragging = false;
+        Point dragStartScreen = default;
+        double startX = 0, startY = 0;
+        headerBorder.MouseLeftButtonDown += (_, e) =>
+        {
+            if (e.OriginalSource is Button) return;
+            dragging = true;
+            dragStartScreen = e.GetPosition(this);
+            startX = model.IsPinned ? model.PinnedScreenX : model.X;
+            startY = model.IsPinned ? model.PinnedScreenY : model.Y;
+            headerBorder.CaptureMouse();
+            e.Handled = true;
+        };
+        headerBorder.MouseMove += (_, e) =>
+        {
+            if (!dragging || _camera == null) return;
+            var cur = e.GetPosition(this);
+            double dx = cur.X - dragStartScreen.X;
+            double dy = cur.Y - dragStartScreen.Y;
+            if (model.IsPinned)
+            {
+                model.PinnedScreenX = startX + dx;
+                model.PinnedScreenY = startY + dy;
+            }
+            else
+            {
+                model.X = startX + dx / Math.Max(0.15, _camera.Zoom);
+                model.Y = startY + dy / Math.Max(0.15, _camera.Zoom);
+            }
+            SyncLayout();
+        };
+        headerBorder.MouseLeftButtonUp += (_, _) =>
+        {
+            if (!dragging) return;
+            dragging = false;
+            headerBorder.ReleaseMouseCapture();
+            DocumentModified?.Invoke();
+        };
+
+        // Body content by media kind
+        var bodyHost = new Grid { Margin = new Thickness(8, 6, 8, 8) };
+        Grid.SetRow(bodyHost, 1);
+
+        if (model.Kind == MediaItemKind.YouTube)
+        {
+            // Inline embedded WebView2 YouTube player (views directly like an inserted video!)
+            var ytDock = new DockPanel();
+            var footerBar = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+
+            var btnBrowser = new Button
+            {
+                Content = "🌐 Browser",
+                Style = (Style)Application.Current.FindResource("RibbonToolButtonStyle"),
+                Padding = new Thickness(8, 2, 8, 2),
+                Height = 24,
+                FontSize = 11
+            };
+            btnBrowser.Click += (_, _) =>
+            {
+                try { Process.Start(new ProcessStartInfo(model.SourceUrl) { UseShellExecute = true }); } catch { }
+            };
+
+            DockPanel.SetDock(btnBrowser, Dock.Right);
+            footerBar.Children.Add(btnBrowser);
+
+            var urlTxt = new TextBlock
+            {
+                Text = model.SourceUrl,
+                FontSize = 11,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            urlTxt.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedDark");
+            footerBar.Children.Add(urlTxt);
+
+            DockPanel.SetDock(footerBar, Dock.Bottom);
+            ytDock.Children.Add(footerBar);
+
+            var webView = new Microsoft.Web.WebView2.Wpf.WebView2
+            {
+                DefaultBackgroundColor = System.Drawing.Color.Black
+            };
+            var videoFrame = new Border
+            {
+                Background = Brushes.Black,
+                CornerRadius = new CornerRadius(6),
+                ClipToBounds = true,
+                Child = webView
+            };
+            ytDock.Children.Add(videoFrame);
+
+            // Right-click menu on the YouTube card header/footer: Change Link, Open in Browser, Remove
+            var ytCtx = new ContextMenu();
+            if (Application.Current.TryFindResource("DarkContextMenuStyle") is Style dmStyle) ytCtx.Style = dmStyle;
+            var itemStyle = Application.Current.TryFindResource("DarkMenuItemStyle") as Style;
+            var miChangeLink = new MenuItem { Header = "🔗 Change YouTube Link...", Style = itemStyle };
+            miChangeLink.Click += async (_, _) =>
+            {
+                var ownerWin = Window.GetWindow(this);
+                string? nextUrl = AppDialog.PromptText(
+                    ownerWin,
+                    "Change YouTube Link",
+                    "Paste a YouTube video link (youtube.com or youtu.be):",
+                    model.SourceUrl);
+                if (string.IsNullOrWhiteSpace(nextUrl)) return;
+                nextUrl = nextUrl.Trim();
+                model.SourceUrl = nextUrl;
+                model.Title = YouTubeUrlHelper.TryExtractVideoId(nextUrl, out string newVidId)
+                    ? $"YouTube ({newVidId})"
+                    : "YouTube";
+                urlTxt.Text = nextUrl;
+                titleLbl.Text = $"▶  {model.Title}";
+                DocumentModified?.Invoke();
+                try { await YouTubeUrlHelper.NavigateYouTubeAsync(webView, nextUrl); } catch { }
+            };
+            var miOpenBrowser = new MenuItem { Header = "🌐 Open in Browser", Style = itemStyle };
+            miOpenBrowser.Click += (_, _) =>
+            {
+                try { Process.Start(new ProcessStartInfo(model.SourceUrl) { UseShellExecute = true }); } catch { }
+            };
+            var miRemove = new MenuItem { Header = "Delete", Style = itemStyle };
+            miRemove.Click += (_, _) =>
+            {
+                if (_document != null)
+                {
+                    DisposeMediaItem(model.Id);
+                    _document.MediaItems.Remove(model);
+                    if (_mediaCards.Remove(model.Id, out var c)) Children.Remove(c);
+                    DocumentModified?.Invoke();
+                }
+            };
+            ytCtx.Items.Add(miChangeLink);
+            ytCtx.Items.Add(miOpenBrowser);
+            ytCtx.Items.Add(new Separator());
+            ytCtx.Items.Add(miRemove);
+            AppLocalization.TranslateVisualTree(ytCtx);
+            card.ContextMenu = ytCtx;
+
+            bool webViewInitialized = false;
+            Window? fullscreenWin = null;
+
+            void RestoreFromFullscreen()
+            {
+                if (fullscreenWin == null) return;
+                var win = fullscreenWin;
+                fullscreenWin = null;
+                win.Content = null;
+                if (videoFrame.Child == null)
+                {
+                    videoFrame.Child = webView;
+                }
+                try { win.Close(); } catch { }
+            }
+
+            webView.Loaded += async (_, _) =>
+            {
+                if (webViewInitialized) return;
+                webViewInitialized = true;
+                try
+                {
+                    await YouTubeUrlHelper.NavigateYouTubeAsync(webView, model.SourceUrl);
+                    if (webView.CoreWebView2 != null)
+                    {
+                        webView.CoreWebView2.ContainsFullScreenElementChanged += (_, _) =>
+                        {
+                            if (webView.CoreWebView2.ContainsFullScreenElement)
+                            {
+                                if (fullscreenWin != null) return;
+                                videoFrame.Child = null;
+                                fullscreenWin = new Window
+                                {
+                                    WindowStyle = WindowStyle.None,
+                                    ResizeMode = ResizeMode.NoResize,
+                                    WindowState = WindowState.Maximized,
+                                    Topmost = true,
+                                    Background = Brushes.Black,
+                                    Content = webView
+                                };
+                                fullscreenWin.PreviewKeyDown += (_, ke) =>
+                                {
+                                    if (ke.Key == Key.Escape)
+                                    {
+                                        RestoreFromFullscreen();
+                                    }
+                                };
+                                fullscreenWin.Closed += (_, _) => RestoreFromFullscreen();
+                                fullscreenWin.Show();
+                            }
+                            else
+                            {
+                                RestoreFromFullscreen();
+                            }
+                        };
+                    }
+                }
+                catch { }
+            };
+
+            _mediaDisposersById[model.Id] = () =>
+            {
+                RestoreFromFullscreen();
+                try { webView.CoreWebView2?.Navigate("about:blank"); } catch { }
+                try { webView.Dispose(); } catch { }
+            };
+
+            bodyHost.Children.Add(ytDock);
+        }
+        else
+        {
+            // Local Video or Audio file embedded in .notes
+            string? cachedPath = !string.IsNullOrWhiteSpace(model.EmbeddedAssetId)
+                ? ResolveEmbeddedMediaPath?.Invoke(model.EmbeddedAssetId, model.FileName)
+                : null;
+
+            var playerGrid = new DockPanel();
+            var controlsBar = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+            var btnPlay = new Button
+            {
+                Content = "▶",
+                Width = 30,
+                Height = 26,
+                Padding = new Thickness(0),
+                Style = (Style)Application.Current.FindResource("RibbonToolButtonStyle"),
+                Margin = new Thickness(0, 0, 6, 0)
+            };
+            var lblTime = new TextBlock
+            {
+                Text = "00:00",
+                FontSize = 11,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(6, 0, 6, 0)
+            };
+            lblTime.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedDark");
+            var slider = new Slider { Minimum = 0, Maximum = 100, VerticalAlignment = VerticalAlignment.Center };
+
+            DockPanel.SetDock(btnPlay, Dock.Left);
+            if (model.Kind == MediaItemKind.Video && !string.IsNullOrWhiteSpace(cachedPath))
+            {
+                var btnPopOut = new Button
+                {
+                    Content = "⤢",
+                    Width = 26,
+                    Height = 26,
+                    Padding = new Thickness(0),
+                    Style = (Style)Application.Current.FindResource("RibbonToolButtonStyle"),
+                    ToolTip = "Open in External Video Viewer"
+                };
+                btnPopOut.Click += (_, _) =>
+                {
+                    var viewer = new ExternalVideoViewerWindow(model.Title, cachedPath, isLocalFile: true);
+                    viewer.Show();
+                };
+                DockPanel.SetDock(btnPopOut, Dock.Right);
+                controlsBar.Children.Add(btnPopOut);
+            }
+            DockPanel.SetDock(lblTime, Dock.Right);
+            controlsBar.Children.Add(btnPlay);
+            controlsBar.Children.Add(lblTime);
+            controlsBar.Children.Add(slider);
+
+            DockPanel.SetDock(controlsBar, Dock.Bottom);
+            playerGrid.Children.Add(controlsBar);
+
+            var mediaEl = new MediaElement
+            {
+                LoadedBehavior = MediaState.Manual,
+                UnloadedBehavior = MediaState.Stop,
+                Stretch = Stretch.Uniform,
+                ScrubbingEnabled = true
+            };
+            if (!string.IsNullOrWhiteSpace(cachedPath) && System.IO.File.Exists(cachedPath))
+            {
+                mediaEl.Source = new Uri(cachedPath, UriKind.Absolute);
+            }
+
+            if (model.Kind == MediaItemKind.Video)
+            {
+                var videoFrame = new Border
+                {
+                    Background = Brushes.Black,
+                    CornerRadius = new CornerRadius(6),
+                    ClipToBounds = true,
+                    Child = mediaEl
+                };
+                playerGrid.Children.Add(videoFrame);
+            }
+            else
+            {
+                // Audio card keeps hidden MediaElement for playback + clean audio label
+                mediaEl.Width = 1;
+                mediaEl.Height = 1;
+                var audioPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                audioPanel.Children.Add(mediaEl);
+                var audioName = new TextBlock
+                {
+                    Text = string.IsNullOrWhiteSpace(cachedPath) ? "Audio file not found" : model.FileName,
+                    FontSize = 12,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                audioName.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedDark");
+                audioPanel.Children.Add(audioName);
+                playerGrid.Children.Add(audioPanel);
+            }
+
+            bool isPlaying = false;
+            bool scrubbing = false;
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+            timer.Tick += (_, _) =>
+            {
+                if (mediaEl.NaturalDuration.HasTimeSpan)
+                {
+                    slider.Maximum = Math.Max(1.0, mediaEl.NaturalDuration.TimeSpan.TotalSeconds);
+                    if (!scrubbing) slider.Value = mediaEl.Position.TotalSeconds;
+                    lblTime.Text = $"{mediaEl.Position:mm\\:ss} / {mediaEl.NaturalDuration.TimeSpan:mm\\:ss}";
+                }
+            };
+            mediaEl.MediaEnded += (_, _) =>
+            {
+                isPlaying = false;
+                btnPlay.Content = "▶";
+                timer.Stop();
+                mediaEl.Position = TimeSpan.Zero;
+                slider.Value = 0;
+            };
+            slider.PreviewMouseLeftButtonDown += (_, _) => scrubbing = true;
+            slider.PreviewMouseLeftButtonUp += (_, _) =>
+            {
+                scrubbing = false;
+                if (mediaEl.NaturalDuration.HasTimeSpan)
+                {
+                    mediaEl.Position = TimeSpan.FromSeconds(slider.Value);
+                }
+            };
+            btnPlay.Click += (_, _) =>
+            {
+                if (mediaEl.Source == null) return;
+                if (isPlaying)
+                {
+                    mediaEl.Pause();
+                    isPlaying = false;
+                    btnPlay.Content = "▶";
+                    timer.Stop();
+                }
+                else
+                {
+                    mediaEl.Play();
+                    isPlaying = true;
+                    btnPlay.Content = "⏸";
+                    timer.Start();
+                }
+            };
+
+            _mediaDisposersById[model.Id] = () =>
+            {
+                timer.Stop();
+                try { mediaEl.Stop(); mediaEl.Close(); mediaEl.Source = null; } catch { }
+            };
+
+            bodyHost.Children.Add(playerGrid);
+        }
+
+        // Bottom-right resize grip
+        var grip = new Border
+        {
+            Width = 14,
+            Height = 14,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Cursor = Cursors.SizeNWSE,
+            Background = Brushes.Transparent
+        };
+        bool resizing = false;
+        Point resizeStart = default;
+        double startW = 0, startH = 0;
+        grip.MouseLeftButtonDown += (_, e) =>
+        {
+            resizing = true;
+            resizeStart = e.GetPosition(this);
+            startW = model.Width;
+            startH = model.Height;
+            grip.CaptureMouse();
+            e.Handled = true;
+        };
+        grip.MouseMove += (_, e) =>
+        {
+            if (!resizing || _camera == null) return;
+            var cur = e.GetPosition(this);
+            double scale = model.IsPinned ? SafeScale(model.PinnedScale) : Math.Max(0.15, _camera.Zoom * SafeScale(model.ContentScale));
+            model.Width = Math.Clamp(startW + (cur.X - resizeStart.X) / scale, 260, 1200);
+            model.Height = Math.Clamp(startH + (cur.Y - resizeStart.Y) / scale, model.Kind == MediaItemKind.Audio ? 110 : 200, 900);
+            SyncLayout();
+        };
+        grip.MouseLeftButtonUp += (_, _) =>
+        {
+            if (!resizing) return;
+            resizing = false;
+            grip.ReleaseMouseCapture();
+            DocumentModified?.Invoke();
+        };
+
+        rootGrid.Children.Add(bodyHost);
+        Grid.SetRow(grip, 1);
+        rootGrid.Children.Add(grip);
+
+        card.Child = rootGrid;
+        _mediaCards[model.Id] = card;
+        Children.Add(card);
     }
 
     // ==================== TO-DO LIST WIDGET ====================
@@ -1437,12 +2035,7 @@ public sealed class CanvasWidgetsLayer : Canvas
         header.Child = headerDock;
 
         // Scalable timer readout (click to edit time when paused!)
-        long initialElapsed = model.ElapsedMs;
-        if (model.IsRunning && model.RunStartUtcTicks > 0)
-        {
-            long deltaMs = (long)TimeSpan.FromTicks(Math.Max(0, DateTime.UtcNow.Ticks - model.RunStartUtcTicks)).TotalMilliseconds;
-            initialElapsed += deltaMs;
-        }
+        long initialElapsed = model.GetEffectiveElapsedMs();
 
         var timeText = new TextBlock
         {
@@ -1584,7 +2177,7 @@ public sealed class CanvasWidgetsLayer : Canvas
         Grid.SetRow(controls, 3);
 
         var btnStartPause = CreateRoundedActionButton(
-            model.IsRunning ? "⏸ Pause" : "▶ Start",
+            model.IsRunning ? AppLocalization.T("widget.pause") : AppLocalization.T("widget.start"),
             "Start or pause stopwatch",
             minWidth: 70, height: 27, cornerRadius: 13.5, fontSize: 11.5);
         btnStartPause.Margin = new Thickness(0, 0, 5, 0);
@@ -1593,18 +2186,18 @@ public sealed class CanvasWidgetsLayer : Canvas
             : new SolidColorBrush(Color.FromRgb(16, 185, 129));
         btnStartPause.Foreground = Brushes.White;
 
-        var btnRound = CreateRoundedActionButton("+ Round", "Record a new round / section", minWidth: 64, height: 27, cornerRadius: 13.5, fontSize: 11.5);
+        var btnRound = CreateRoundedActionButton(AppLocalization.T("widget.round"), "Record a new round / section", minWidth: 64, height: 27, cornerRadius: 13.5, fontSize: 11.5);
         btnRound.Margin = new Thickness(0, 0, 5, 0);
         btnRound.SetResourceReference(Button.BackgroundProperty, "AccentOutlineBg");
         btnRound.SetResourceReference(Button.ForegroundProperty, "OneNotePurple");
         btnRound.Visibility = model.IsRunning ? Visibility.Visible : Visibility.Collapsed;
 
-        var btnReset = CreateRoundedActionButton("↺ Reset", "Reset stopwatch and rounds to zero", minWidth: 62, height: 27, cornerRadius: 13.5, fontSize: 11.5);
+        var btnReset = CreateRoundedActionButton(AppLocalization.T("widget.reset"), "Reset stopwatch and rounds to zero", minWidth: 62, height: 27, cornerRadius: 13.5, fontSize: 11.5);
         btnReset.Margin = new Thickness(0, 0, 5, 0);
         btnReset.Background = new SolidColorBrush(Color.FromRgb(220, 38, 38));
         btnReset.Foreground = Brushes.White;
 
-        var btnSaveResult = CreateRoundedActionButton("💾 Save", "Paste total time & rounds as an editable result card on the page", minWidth: 60, height: 27, cornerRadius: 13.5, fontSize: 11.5);
+        var btnSaveResult = CreateRoundedActionButton(AppLocalization.T("widget.save"), "Paste total time & rounds as an editable result card on the page", minWidth: 60, height: 27, cornerRadius: 13.5, fontSize: 11.5);
         btnSaveResult.SetResourceReference(Button.BackgroundProperty, "OneNotePurpleBorder");
         btnSaveResult.Foreground = Brushes.White;
 
@@ -1748,7 +2341,7 @@ public sealed class CanvasWidgetsLayer : Canvas
                 state.IsRunning = true;
                 model.IsRunning = true;
                 model.RunStartUtcTicks = DateTime.UtcNow.Ticks;
-                btnStartPause.Content = "⏸ Pause";
+                btnStartPause.Content = AppLocalization.T("widget.pause");
                 btnStartPause.Background = new SolidColorBrush(Color.FromRgb(245, 158, 11));
                 btnRound.Visibility = Visibility.Visible;
                 statusDot.Fill = new SolidColorBrush(Color.FromRgb(16, 185, 129));
@@ -1764,7 +2357,7 @@ public sealed class CanvasWidgetsLayer : Canvas
                 state.IsRunning = false;
                 model.IsRunning = false;
                 model.RunStartUtcTicks = 0;
-                btnStartPause.Content = "▶ Start";
+                btnStartPause.Content = AppLocalization.T("widget.start");
                 btnStartPause.Background = new SolidColorBrush(Color.FromRgb(16, 185, 129));
                 btnRound.Visibility = Visibility.Collapsed;
                 statusDot.Fill = new SolidColorBrush(Color.FromRgb(245, 158, 11));
@@ -1813,7 +2406,7 @@ public sealed class CanvasWidgetsLayer : Canvas
             model.IsRunning = false;
             model.RunStartUtcTicks = 0;
             model.Rounds.Clear();
-            btnStartPause.Content = "▶ Start";
+            btnStartPause.Content = AppLocalization.T("widget.start");
             btnStartPause.Background = new SolidColorBrush(Color.FromRgb(16, 185, 129));
             btnRound.Visibility = Visibility.Collapsed;
             statusDot.Fill = new SolidColorBrush(Color.FromRgb(148, 163, 184));
@@ -2257,9 +2850,9 @@ public sealed class CanvasWidgetsLayer : Canvas
         {
             if (!st.IsRunning) continue;
             anyRunning = true;
-            long ms = st.CurrentElapsedMs;
-            st.Model.ElapsedMs = ms;
-            st.TimeText.Text = FormatElapsed(ms);
+            // Only update the visual readout — keep Model.ElapsedMs as the frozen base before RunStartUtcTicks
+            // so syncing/reloading never double-counts elapsed time!
+            st.TimeText.Text = FormatElapsed(st.CurrentElapsedMs);
         }
         if (!anyRunning)
         {

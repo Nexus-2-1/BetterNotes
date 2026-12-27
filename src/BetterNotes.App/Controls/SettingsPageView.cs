@@ -173,7 +173,7 @@ public sealed class SettingsPageView : UserControl
         var header = new DockPanel { Margin = new Thickness(0, 0, 0, 22) };
         var btnBack = new Button
         {
-            Content = "← Back to Note",
+            Content = AppLocalization.T("settings.back"),
             Style = (Style)Application.Current.FindResource("OneNotePurpleOutlineButtonStyle"),
             Padding = new Thickness(14, 6, 14, 6),
             VerticalAlignment = VerticalAlignment.Center
@@ -187,7 +187,7 @@ public sealed class SettingsPageView : UserControl
         titleRow.Children.Add(new Border { Margin = new Thickness(0, 0, 10, 0), Child = CreateGearIcon(22) });
         var titleTxt = new TextBlock
         {
-            Text = "Settings",
+            Text = AppLocalization.T("settings.title"),
             FontSize = 22,
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center
@@ -218,7 +218,7 @@ public sealed class SettingsPageView : UserControl
 
         var subTxt = new TextBlock
         {
-            Text = "Themes, page defaults, search, gestures, and updates.",
+            Text = AppLocalization.T("settings.subtitle"),
             FontSize = 12.5,
             Margin = new Thickness(0, 4, 0, 0)
         };
@@ -227,6 +227,9 @@ public sealed class SettingsPageView : UserControl
 
         header.Children.Add(titleStack);
         _contentStack.Children.Add(header);
+
+        // 0. Language Card
+        _contentStack.Children.Add(BuildLanguageCard());
 
         // 1. Skins / Appearance Card
         _contentStack.Children.Add(BuildSkinsCard());
@@ -251,6 +254,8 @@ public sealed class SettingsPageView : UserControl
 
         // 7. About & GitHub Updates Card
         _contentStack.Children.Add(BuildAboutAndUpdatesCard());
+
+        AppLocalization.TranslateVisualTree(this);
     }
 
     private Border BuildBeautifyCard()
@@ -434,9 +439,71 @@ public sealed class SettingsPageView : UserControl
         return card;
     }
 
+    private Border BuildLanguageCard()
+    {
+        var (card, body) = CreateSectionCard(
+            AppLocalization.T("settings.language.title"),
+            AppLocalization.T("settings.language.subtitle"));
+
+        string activeCode = string.IsNullOrWhiteSpace(_settings.LanguageCode) ? "en" : _settings.LanguageCode;
+
+        var combo = new ComboBox
+        {
+            Width = 290,
+            Height = 36,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new Thickness(0, 2, 0, 8),
+            FontSize = 13,
+            Style = (Style)Application.Current.FindResource("DarkComboBoxStyle")
+        };
+
+        ComboBoxItem? selectedItem = null;
+        foreach (var lang in AppLocalization.SupportedLanguages)
+        {
+            string label = string.Equals(lang.NativeName, lang.DisplayName, StringComparison.OrdinalIgnoreCase)
+                ? lang.NativeName
+                : $"{lang.NativeName}  ({lang.DisplayName})";
+            var item = new ComboBoxItem
+            {
+                Content = label,
+                Tag = lang.Code,
+                Padding = new Thickness(10, 6, 10, 6),
+                FontSize = 13
+            };
+            combo.Items.Add(item);
+            if (string.Equals(activeCode, lang.Code, StringComparison.OrdinalIgnoreCase))
+            {
+                selectedItem = item;
+            }
+        }
+        combo.SelectedItem = selectedItem ?? (combo.Items.Count > 0 ? combo.Items[0] : null);
+        combo.SelectionChanged += (_, _) =>
+        {
+            if (combo.SelectedItem is ComboBoxItem ci && ci.Tag is string code &&
+                !string.Equals(_settings.LanguageCode, code, StringComparison.OrdinalIgnoreCase))
+            {
+                _settings.LanguageCode = code;
+                AppLocalization.SetLanguage(code);
+                _onSettingsChanged();
+                RebuildDeferred();
+            }
+        };
+        body.Children.Add(combo);
+
+        var hintTxt = new TextBlock
+        {
+            Text = AppLocalization.T("settings.language.hint"),
+            FontSize = 11.5
+        };
+        hintTxt.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedDark");
+        body.Children.Add(hintTxt);
+
+        return card;
+    }
+
     private Border BuildLayoutCard()
     {
-        var (card, body) = CreateSectionCard("Layout", "Position notebooks/sections and pages independently.");
+        var (card, body) = CreateSectionCard(AppLocalization.T("settings.layout.title"), AppLocalization.T("settings.layout.subtitle"));
 
         _settings.EnsureLayoutNormalized();
 
@@ -463,13 +530,13 @@ public sealed class SettingsPageView : UserControl
         var controls = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
 
         // Row 1: Sections & Notebooks position (Left / Right / Top)
-        controls.Children.Add(CreateSubLabel("Notebooks & Sections"));
+        controls.Children.Add(CreateSubLabel(AppLocalization.T("settings.layout.sections")));
         var secRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 12) };
         foreach (var (pos, label) in new (SectionsPanePosition, string)[]
         {
-            (SectionsPanePosition.Left, "Left"),
-            (SectionsPanePosition.Right, "Right"),
-            (SectionsPanePosition.Top, "Top Tabs")
+            (SectionsPanePosition.Left, AppLocalization.T("settings.layout.left")),
+            (SectionsPanePosition.Right, AppLocalization.T("settings.layout.right")),
+            (SectionsPanePosition.Top, AppLocalization.T("settings.layout.top_tabs"))
         })
         {
             bool sel = _settings.SectionsPosition == pos;
@@ -501,12 +568,12 @@ public sealed class SettingsPageView : UserControl
         controls.Children.Add(secRow);
 
         // Row 2: Pages List position (Left / Right)
-        controls.Children.Add(CreateSubLabel("Pages List"));
+        controls.Children.Add(CreateSubLabel(AppLocalization.T("settings.layout.pages")));
         var pgRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
         foreach (var (pos, label) in new (PagesPanePosition, string)[]
         {
-            (PagesPanePosition.Left, "Left"),
-            (PagesPanePosition.Right, "Right")
+            (PagesPanePosition.Left, AppLocalization.T("settings.layout.left")),
+            (PagesPanePosition.Right, AppLocalization.T("settings.layout.right"))
         })
         {
             bool sel = _settings.PagesPosition == pos;
@@ -608,7 +675,7 @@ public sealed class SettingsPageView : UserControl
 
     private Border BuildSkinsCard()
     {
-        var (card, body) = CreateSectionCard("Appearance", "Choose a theme.");
+        var (card, body) = CreateSectionCard(AppLocalization.T("settings.appearance.title"), AppLocalization.T("settings.appearance.subtitle"));
 
         var grid = new System.Windows.Controls.Primitives.UniformGrid
         {
@@ -682,7 +749,7 @@ public sealed class SettingsPageView : UserControl
             {
                 var check = new TextBlock
                 {
-                    Text = "✓ Active",
+                    Text = AppLocalization.T("settings.appearance.active"),
                     FontSize = 11,
                     FontWeight = FontWeights.SemiBold,
                     VerticalAlignment = VerticalAlignment.Center
@@ -732,8 +799,8 @@ public sealed class SettingsPageView : UserControl
     private Border BuildDefaultBackgroundCard()
     {
         var (card, body) = CreateSectionCard(
-            "Default Page Background",
-            "Used for new pages.");
+            AppLocalization.T("settings.bg.title"),
+            AppLocalization.T("settings.bg.subtitle"));
 
         var paperColor = ColorFromArgb(_settings.DefaultPagePaperColorArgb == 0 ? 0xFFFFFFFFu : _settings.DefaultPagePaperColorArgb);
         var lineColor = ColorFromArgb(_settings.DefaultBackgroundLineColorArgb == 0 ? 0xFF93C5FDu : _settings.DefaultBackgroundLineColorArgb);
@@ -762,7 +829,7 @@ public sealed class SettingsPageView : UserControl
         var colorControls = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
 
         // Default Page Paper Colour
-        var paperLbl = CreateSubLabel("Default Paper Colour");
+        var paperLbl = CreateSubLabel(AppLocalization.T("settings.bg.paper_color"));
         colorControls.Children.Add(paperLbl);
 
         var paperRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 12) };
@@ -793,7 +860,7 @@ public sealed class SettingsPageView : UserControl
 
         var btnCustomPaper = new Button
         {
-            Content = "Custom...",
+            Content = AppLocalization.T("settings.bg.custom"),
             Style = (Style)Application.Current.FindResource("RibbonToolButtonStyle"),
             Padding = new Thickness(9, 4, 9, 4),
             Height = 28,
@@ -813,7 +880,7 @@ public sealed class SettingsPageView : UserControl
         colorControls.Children.Add(paperRow);
 
         // Default Rule / Grid Line Colour
-        colorControls.Children.Add(CreateSubLabel("Default Rule / Grid Line Colour"));
+        colorControls.Children.Add(CreateSubLabel(AppLocalization.T("settings.bg.line_color")));
         var lineRow = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
         foreach (uint argb in LineColorPresets)
         {
@@ -841,7 +908,7 @@ public sealed class SettingsPageView : UserControl
 
         var btnCustomLine = new Button
         {
-            Content = "Custom...",
+            Content = AppLocalization.T("settings.bg.custom"),
             Style = (Style)Application.Current.FindResource("RibbonToolButtonStyle"),
             Padding = new Thickness(9, 3, 9, 3),
             Height = 24,
@@ -864,8 +931,40 @@ public sealed class SettingsPageView : UserControl
         topGrid.Children.Add(colorControls);
         body.Children.Add(topGrid);
 
+        // Default Page Layout (Infinite / A4 Portrait / A4 Landscape)
+        body.Children.Add(CreateSubLabel("Default Page Layout"));
+        var layoutRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 12) };
+        foreach (var (mode, label) in new (PageLayoutMode, string)[]
+        {
+            (PageLayoutMode.Infinite, "Infinite"),
+            (PageLayoutMode.A4Portrait, "A4 Portrait"),
+            (PageLayoutMode.A4Landscape, "A4 Landscape")
+        })
+        {
+            bool sel = _settings.DefaultPageLayout == mode;
+            var btn = new Button
+            {
+                Content = label,
+                Style = (Style)Application.Current.FindResource(sel ? "OneNotePurpleOutlineButtonStyle" : "RibbonToolButtonStyle"),
+                Padding = new Thickness(12, 5, 12, 5),
+                Margin = new Thickness(0, 0, 6, 0)
+            };
+            var captured = mode;
+            btn.Click += (_, _) =>
+            {
+                if (_settings.DefaultPageLayout != captured)
+                {
+                    _settings.DefaultPageLayout = captured;
+                    _onSettingsChanged();
+                    RebuildDeferred();
+                }
+            };
+            layoutRow.Children.Add(btn);
+        }
+        body.Children.Add(layoutRow);
+
         // Default Background Type & Spacing Tiles
-        body.Children.Add(CreateSubLabel("Default Pattern & Spacing"));
+        body.Children.Add(CreateSubLabel(AppLocalization.T("settings.bg.pattern")));
         var patternWrap = new WrapPanel { Margin = new Thickness(0, 6, 0, 14) };
 
         Border CreateTile(PaperBackground bg, double spacing, string label)
@@ -884,7 +983,7 @@ public sealed class SettingsPageView : UserControl
                 Child = bg == PaperBackground.Blank
                     ? new TextBlock
                     {
-                        Text = "None",
+                        Text = AppLocalization.T("settings.bg.none"),
                         Foreground = ThemeManager.IsColorDark(_settings.DefaultPagePaperColorArgb) ? Brushes.White : Brushes.Black,
                         FontSize = 11.5,
                         HorizontalAlignment = HorizontalAlignment.Center,
@@ -936,7 +1035,7 @@ public sealed class SettingsPageView : UserControl
         var actionRow = new StackPanel { Orientation = Orientation.Horizontal };
         var btnApplyCurrent = new Button
         {
-            Content = "Apply to Currently Open Page",
+            Content = AppLocalization.T("settings.bg.apply_current"),
             Style = (Style)Application.Current.FindResource("OneNotePurpleOutlineButtonStyle"),
             Padding = new Thickness(12, 6, 12, 6),
             Margin = new Thickness(0, 0, 10, 0)
@@ -945,7 +1044,7 @@ public sealed class SettingsPageView : UserControl
 
         var btnResetBg = new Button
         {
-            Content = "Reset Defaults to Pure White",
+            Content = AppLocalization.T("settings.bg.reset"),
             Style = (Style)Application.Current.FindResource("RibbonToolButtonStyle"),
             Padding = new Thickness(10, 6, 10, 6)
         };
@@ -1004,8 +1103,8 @@ public sealed class SettingsPageView : UserControl
     private Border BuildSearchCard()
     {
         var (card, body) = CreateSectionCard(
-            "Search",
-            "Handwriting recognition in search.");
+            AppLocalization.T("settings.search.title"),
+            AppLocalization.T("settings.search.subtitle"));
 
         var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
 
@@ -1031,7 +1130,7 @@ public sealed class SettingsPageView : UserControl
         var infoStack = new StackPanel { Margin = new Thickness(0, 0, 16, 0) };
         var title = new TextBlock
         {
-            Text = "Search inside handwriting",
+            Text = AppLocalization.T("settings.search.hw_title"),
             FontSize = 13.5,
             FontWeight = FontWeights.SemiBold
         };
@@ -1040,7 +1139,7 @@ public sealed class SettingsPageView : UserControl
 
         var desc = new TextBlock
         {
-            Text = "Include handwritten notes in search results.",
+            Text = AppLocalization.T("settings.search.hw_desc"),
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 3, 0, 0)
@@ -1068,8 +1167,8 @@ public sealed class SettingsPageView : UserControl
     private Border BuildPenGesturesCard()
     {
         var (card, body) = CreateSectionCard(
-            "Pen Gestures",
-            "Quick pen actions while drawing.");
+            AppLocalization.T("settings.gestures.title"),
+            AppLocalization.T("settings.gestures.subtitle"));
 
         var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2) };
 
@@ -1095,7 +1194,7 @@ public sealed class SettingsPageView : UserControl
         var infoStack = new StackPanel { Margin = new Thickness(0, 0, 16, 0) };
         var title = new TextBlock
         {
-            Text = "Scratch-out to erase",
+            Text = AppLocalization.T("settings.gestures.scratch_title"),
             FontSize = 13.5,
             FontWeight = FontWeights.SemiBold
         };
@@ -1104,7 +1203,7 @@ public sealed class SettingsPageView : UserControl
 
         var desc = new TextBlock
         {
-            Text = "Scribble over ink with a pen to erase it.",
+            Text = AppLocalization.T("settings.gestures.scratch_desc"),
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 3, 0, 0)
@@ -1147,7 +1246,7 @@ public sealed class SettingsPageView : UserControl
         var holdInfo = new StackPanel { Margin = new Thickness(0, 0, 16, 0) };
         var holdTitle = new TextBlock
         {
-            Text = "Hold to snap shape",
+            Text = AppLocalization.T("settings.gestures.hold_title"),
             FontSize = 13.5,
             FontWeight = FontWeights.SemiBold
         };
@@ -1156,7 +1255,7 @@ public sealed class SettingsPageView : UserControl
 
         var holdDesc = new TextBlock
         {
-            Text = "Draw a shape and hold to snap it cleanly.",
+            Text = AppLocalization.T("settings.gestures.hold_desc"),
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 3, 0, 0)
@@ -1198,7 +1297,7 @@ public sealed class SettingsPageView : UserControl
         var axisInfo = new StackPanel { Margin = new Thickness(0, 0, 16, 0) };
         var axisTitle = new TextBlock
         {
-            Text = "Separate X / Y scrolling",
+            Text = AppLocalization.T("settings.gestures.axis_title"),
             FontSize = 13.5,
             FontWeight = FontWeights.SemiBold
         };
@@ -1207,7 +1306,7 @@ public sealed class SettingsPageView : UserControl
 
         var axisDesc = new TextBlock
         {
-            Text = "Lock panning to either horizontal or vertical.",
+            Text = AppLocalization.T("settings.gestures.axis_desc"),
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 3, 0, 0)
@@ -1223,11 +1322,13 @@ public sealed class SettingsPageView : UserControl
     private Border BuildAboutAndUpdatesCard()
     {
         var (card, body) = CreateSectionCard(
-            "About & Updates",
-            "App version and automatic GitHub Releases update checker.");
+            AppLocalization.T("settings.about.title"),
+            AppLocalization.T("settings.about.subtitle"));
 
         // Version display row
-        string installMode = GitHubUpdateService.IsInstalledApp() ? "Installed" : "Portable";
+        string installMode = GitHubUpdateService.IsInstalledApp()
+            ? AppLocalization.T("settings.about.installed_mode")
+            : AppLocalization.T("settings.about.portable_mode");
         var verRow = new DockPanel { Margin = new Thickness(0, 2, 0, 12) };
         var verBadge = new Border
         {
@@ -1250,13 +1351,13 @@ public sealed class SettingsPageView : UserControl
         verRow.Children.Add(verBadge);
 
         var verInfo = new StackPanel { Margin = new Thickness(0, 0, 16, 0) };
-        var verTitle = new TextBlock { Text = "Installed Version", FontSize = 13.5, FontWeight = FontWeights.SemiBold };
+        var verTitle = new TextBlock { Text = AppLocalization.T("settings.about.installed_version"), FontSize = 13.5, FontWeight = FontWeights.SemiBold };
         verTitle.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryDark");
         var verDesc = new TextBlock
         {
             Text = GitHubUpdateService.IsInstalledApp()
-                ? "Installed via Windows Setup — updates automatically upgrade your installation in place."
-                : "Running in Portable mode — updates download the newest portable executable.",
+                ? AppLocalization.T("settings.about.installed_desc")
+                : AppLocalization.T("settings.about.portable_desc"),
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 2, 0, 0)
@@ -1272,11 +1373,11 @@ public sealed class SettingsPageView : UserControl
         body.Children.Add(divider1);
 
         // GitHub repository input
-        body.Children.Add(CreateSubLabel("GitHub Repository (owner/repo or URL)"));
+        body.Children.Add(CreateSubLabel(AppLocalization.T("settings.about.repo_label")));
         var repoRow = new DockPanel { Margin = new Thickness(0, 6, 0, 12) };
         var btnCheck = new Button
         {
-            Content = "Check for Updates",
+            Content = AppLocalization.T("settings.about.check_updates"),
             Height = 32,
             Padding = new Thickness(14, 0, 14, 0),
             Margin = new Thickness(10, 0, 0, 0),
@@ -1295,7 +1396,7 @@ public sealed class SettingsPageView : UserControl
             VerticalContentAlignment = VerticalAlignment.Center,
             Padding = new Thickness(8, 0, 8, 0),
             FontSize = 12.5,
-            ToolTip = "Example: Nexus-2-1/BetterNotes (checks GitHub Releases for newer Setup / Portable builds)"
+            ToolTip = "Example: Nexus-2-1/BetterNotes"
         };
         txtRepo.SetResourceReference(Control.BackgroundProperty, "BgPagesPane");
         txtRepo.SetResourceReference(Control.ForegroundProperty, "TextPrimaryDark");
@@ -1318,7 +1419,7 @@ public sealed class SettingsPageView : UserControl
             _onSettingsChanged();
             if (_onCheckForUpdates == null) return;
             btnCheck.IsEnabled = false;
-            btnCheck.Content = "Checking...";
+            btnCheck.Content = AppLocalization.T("settings.about.checking");
             try
             {
                 await _onCheckForUpdates();
@@ -1326,7 +1427,7 @@ public sealed class SettingsPageView : UserControl
             finally
             {
                 btnCheck.IsEnabled = true;
-                btnCheck.Content = "Check for Updates";
+                btnCheck.Content = AppLocalization.T("settings.about.check_updates");
             }
         };
 
@@ -1344,11 +1445,11 @@ public sealed class SettingsPageView : UserControl
         autoCheckRow.Children.Add(autoCheckToggle);
 
         var autoCheckInfo = new StackPanel { Margin = new Thickness(0, 0, 16, 0) };
-        var autoCheckTitle = new TextBlock { Text = "Check for GitHub updates on startup", FontSize = 13.5, FontWeight = FontWeights.SemiBold };
+        var autoCheckTitle = new TextBlock { Text = AppLocalization.T("settings.about.auto_check_title"), FontSize = 13.5, FontWeight = FontWeights.SemiBold };
         autoCheckTitle.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimaryDark");
         var autoCheckDesc = new TextBlock
         {
-            Text = "Checks in the background after startup and always asks before downloading a new version or AI model.",
+            Text = AppLocalization.T("settings.about.auto_check_desc"),
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 2, 0, 0)

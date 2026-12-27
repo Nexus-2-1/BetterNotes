@@ -4,6 +4,7 @@ using System.Text;
 using System.Windows;
 using System.Windows.Threading;
 using BetterNotes.App.Dialogs;
+using BetterNotes.App.Services;
 
 namespace BetterNotes.App;
 
@@ -46,6 +47,18 @@ public partial class App : Application
     {
         // Enable Windows 10/11 native WM_POINTER stack so Pen, Touch, and Mouse are cleanly differentiated
         AppContext.SetSwitch("Switch.System.Windows.Input.Stylus.EnablePointerSupport", true);
+
+        // Automatically localize every dialog/window when loaded using the active UI language
+        EventManager.RegisterClassHandler(
+            typeof(Window),
+            FrameworkElement.LoadedEvent,
+            new RoutedEventHandler((sender, _) =>
+            {
+                if (sender is Window w && w is not BetterNotes.App.MainWindow)
+                {
+                    AppLocalization.TranslateVisualTree(w);
+                }
+            }));
     }
 
     internal static void AttachStartupSplash(SplashScreen? splash)

@@ -13,7 +13,8 @@ public enum ExportFormat
 {
     Pdf,
     Notes,
-    OneNote
+    OneNote,
+    Svg
 }
 
 public sealed class ExportSectionSpec

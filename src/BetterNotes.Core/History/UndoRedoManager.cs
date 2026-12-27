@@ -794,3 +794,57 @@ public sealed class PasteItemsAction(
         foreach (var l in links) document.Links.Remove(l);
     }
 }
+
+public sealed class TogglePdfCollapseAction(PdfPlacement pdf, bool newCollapsedState) : IUndoableAction
+{
+    private readonly bool _oldCollapsedState = pdf.IsCollapsed;
+    public string Description => newCollapsedState ? "Collapse PDF" : "Expand PDF";
+
+    public void Execute() => pdf.IsCollapsed = newCollapsedState;
+    public void Undo() => pdf.IsCollapsed = _oldCollapsedState;
+}
+
+public sealed class DocumentSnapshotUndoAction(
+    PageDocument document,
+    string description,
+    string beforeJson,
+    string afterJson) : IUndoableAction
+{
+    public string Description => description;
+
+    public void Execute() => Restore(afterJson);
+    public void Undo() => Restore(beforeJson);
+
+    private void Restore(string json)
+    {
+        var restored = System.Text.Json.JsonSerializer.Deserialize<PageDocument>(json);
+        if (restored == null) return;
+
+        document.Strokes.Clear();
+        document.Strokes.AddRange(restored.Strokes);
+        foreach (var s in document.Strokes) s.RecalculateBounds();
+
+        document.TextNotes.Clear();
+        document.TextNotes.AddRange(restored.TextNotes);
+        document.Images.Clear();
+        document.Images.AddRange(restored.Images);
+        document.Equations.Clear();
+        document.Equations.AddRange(restored.Equations);
+        document.Links.Clear();
+        document.Links.AddRange(restored.Links);
+        document.TodoLists.Clear();
+        document.TodoLists.AddRange(restored.TodoLists);
+        document.Stopwatches.Clear();
+        document.Stopwatches.AddRange(restored.Stopwatches);
+        document.StopwatchResults.Clear();
+        document.StopwatchResults.AddRange(restored.StopwatchResults);
+        document.MediaItems.Clear();
+        document.MediaItems.AddRange(restored.MediaItems);
+        document.PdfPlacements.Clear();
+        document.PdfPlacements.AddRange(restored.PdfPlacements);
+        document.Layers.Clear();
+        document.Layers.AddRange(restored.Layers);
+        document.ActiveLayerId = restored.ActiveLayerId;
+        document.PageLayout = restored.PageLayout;
+    }
+}

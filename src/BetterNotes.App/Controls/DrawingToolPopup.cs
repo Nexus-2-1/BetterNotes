@@ -3,6 +3,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
+using BetterNotes.App.Services;
 using BetterNotes.Core.Models;
 
 namespace BetterNotes.App.Controls;
@@ -309,11 +310,13 @@ public static class DrawingToolUiBuilder
         Action onRequestCustomRgba,
         Action onDelete,
         Action<uint>? onEditCustomColor = null,
-        Action<uint>? onDeleteCustomColor = null)
+        Action<uint>? onDeleteCustomColor = null,
+        bool eraseAllLayers = false,
+        Action<bool>? onEraseAllLayersChanged = null)
     {
         if (preset.Kind == DrawingToolKind.Eraser)
         {
-            return BuildEraserPopup(preset, canDelete, onChanged, onDelete);
+            return BuildEraserPopup(preset, canDelete, onChanged, onDelete, eraseAllLayers, onEraseAllLayersChanged);
         }
 
         return BuildPenOrMarkerPopup(
@@ -332,7 +335,9 @@ public static class DrawingToolUiBuilder
         DrawingToolPreset preset,
         bool canDelete,
         Action onChanged,
-        Action onDelete)
+        Action onDelete,
+        bool eraseAllLayers = false,
+        Action<bool>? onEraseAllLayersChanged = null)
     {
         var root = CreatePopupChrome(width: 228);
         var stack = new StackPanel();
@@ -423,10 +428,73 @@ public static class DrawingToolUiBuilder
         stack.Children.Add(btnPoint);
         RefreshTypeHighlights();
 
+        if (onEraseAllLayersChanged != null)
+        {
+            stack.Children.Add(CreateDivider());
+            AddLayerScopeSection(stack, eraseAllLayers, onEraseAllLayersChanged);
+        }
+
         stack.Children.Add(CreateDivider());
         stack.Children.Add(CreateDeleteButton(canDelete, onDelete));
 
+        AppLocalization.TranslateVisualTree(root);
         return root;
+    }
+
+    private static void AddLayerScopeSection(StackPanel stack, bool initialAllLayers, Action<bool> onChanged)
+    {
+        stack.Children.Add(new TextBlock
+        {
+            Text = "Layer Scope",
+            Foreground = Brushes.White,
+            FontWeight = FontWeights.SemiBold,
+            FontSize = 12.5,
+            Margin = new Thickness(12, 6, 12, 4)
+        });
+
+        bool allLayers = initialAllLayers;
+        Button? btnCurrent = null;
+        Button? btnAll = null;
+
+        void RefreshScope()
+        {
+            var activeStyle = (Style)Application.Current.FindResource("ActivePopupOptionButtonStyle");
+            var normalStyle = (Style)Application.Current.FindResource("PopupOptionButtonStyle");
+            if (btnCurrent != null) btnCurrent.Style = !allLayers ? activeStyle : normalStyle;
+            if (btnAll != null) btnAll.Style = allLayers ? activeStyle : normalStyle;
+        }
+
+        btnCurrent = new Button
+        {
+            Content = "Current Layer Only",
+            Padding = new Thickness(12, 6, 12, 6),
+            Margin = new Thickness(6, 1, 6, 1),
+            HorizontalContentAlignment = HorizontalAlignment.Left
+        };
+        btnCurrent.Click += (_, _) =>
+        {
+            allLayers = false;
+            RefreshScope();
+            onChanged(false);
+        };
+
+        btnAll = new Button
+        {
+            Content = "All Layers",
+            Padding = new Thickness(12, 6, 12, 6),
+            Margin = new Thickness(6, 1, 6, 4),
+            HorizontalContentAlignment = HorizontalAlignment.Left
+        };
+        btnAll.Click += (_, _) =>
+        {
+            allLayers = true;
+            RefreshScope();
+            onChanged(true);
+        };
+
+        RefreshScope();
+        stack.Children.Add(btnCurrent);
+        stack.Children.Add(btnAll);
     }
 
     private static Border BuildPenOrMarkerPopup(
@@ -641,6 +709,7 @@ public static class DrawingToolUiBuilder
         };
 
         refreshVisuals();
+        AppLocalization.TranslateVisualTree(root);
         return root;
     }
 
@@ -710,10 +779,15 @@ public static class DrawingToolUiBuilder
             "Add a new stroke or point eraser",
             () => onAdd(DrawingToolKind.Eraser)));
 
+        AppLocalization.TranslateVisualTree(root);
         return root;
     }
 
-    public static Border BuildSelectionModePopup(CanvasSelectionMode currentMode, Action<CanvasSelectionMode> onSelect)
+    public static Border BuildSelectionModePopup(
+        CanvasSelectionMode currentMode,
+        Action<CanvasSelectionMode> onSelect,
+        bool selectAllLayers = false,
+        Action<bool>? onSelectAllLayersChanged = null)
     {
         var root = CreatePopupChrome(width: 222);
         var stack = new StackPanel { Margin = new Thickness(0, 4, 0, 6) };
@@ -747,6 +821,14 @@ public static class DrawingToolUiBuilder
 
         stack.Children.Add(btnRect);
         stack.Children.Add(btnLasso);
+
+        if (onSelectAllLayersChanged != null)
+        {
+            stack.Children.Add(CreateDivider());
+            AddLayerScopeSection(stack, selectAllLayers, onSelectAllLayersChanged);
+        }
+
+        AppLocalization.TranslateVisualTree(root);
         return root;
     }
 
@@ -806,6 +888,7 @@ public static class DrawingToolUiBuilder
             stack.Children.Add(btn);
         }
 
+        AppLocalization.TranslateVisualTree(root);
         return root;
     }
 
@@ -1196,6 +1279,7 @@ public static class DrawingToolUiBuilder
             onRequestCustomRgba));
 
         stack.Margin = new Thickness(0, 0, 0, 4);
+        AppLocalization.TranslateVisualTree(root);
         return root;
     }
 
@@ -1355,6 +1439,7 @@ public static class DrawingToolUiBuilder
         }
         stack.Children.Add(snapBtn);
 
+        AppLocalization.TranslateVisualTree(root);
         return root;
     }
 
@@ -1764,6 +1849,7 @@ public static class DrawingToolUiBuilder
             stack.Children.Add(btn);
         }
 
+        AppLocalization.TranslateVisualTree(root);
         return root;
     }
 
@@ -1777,11 +1863,74 @@ public static class DrawingToolUiBuilder
         Action onRequestCustomRgba,
         uint currentPaperColorArgb = 0xFFFFFFFFu,
         Action<uint>? onSelectPaperColor = null,
-        Action? onRequestPaperCustomColor = null)
+        Action? onRequestPaperCustomColor = null,
+        PageLayoutMode currentLayout = PageLayoutMode.Infinite,
+        Action<PageLayoutMode>? onSelectLayout = null)
     {
         var root = CreatePopupChrome(width: 318);
         var stack = new StackPanel { Margin = new Thickness(0, 6, 0, 6) };
         root.Child = stack;
+
+        // Section 0: Page Size / Layout (Infinite, A4 Portrait, A4 Landscape)
+        if (onSelectLayout != null)
+        {
+            stack.Children.Add(new TextBlock
+            {
+                Text = "Page Layout",
+                Foreground = Brushes.White,
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 13.5,
+                Margin = new Thickness(12, 4, 12, 6)
+            });
+
+            var layoutGrid = new System.Windows.Controls.Primitives.UniformGrid
+            {
+                Columns = 3,
+                Margin = new Thickness(12, 0, 12, 8)
+            };
+
+            PageLayoutMode activeLayout = currentLayout;
+            var layoutButtons = new List<(Button Btn, PageLayoutMode Mode)>();
+
+            void RefreshLayoutButtons()
+            {
+                var activeStyle = (Style)Application.Current.FindResource("ActivePopupOptionButtonStyle");
+                var normalStyle = (Style)Application.Current.FindResource("PopupOptionButtonStyle");
+                foreach (var (b, m) in layoutButtons)
+                {
+                    b.Style = m == activeLayout ? activeStyle : normalStyle;
+                }
+            }
+
+            foreach (var (mode, label) in new (PageLayoutMode, string)[]
+            {
+                (PageLayoutMode.Infinite, "Infinite"),
+                (PageLayoutMode.A4Portrait, "A4 Portrait"),
+                (PageLayoutMode.A4Landscape, "A4 Landscape")
+            })
+            {
+                var capturedMode = mode;
+                var btn = new Button
+                {
+                    Content = label,
+                    Padding = new Thickness(6, 6, 6, 6),
+                    Margin = new Thickness(0, 0, 4, 0),
+                    FontSize = 11.5,
+                    HorizontalContentAlignment = HorizontalAlignment.Center
+                };
+                btn.Click += (_, _) =>
+                {
+                    activeLayout = capturedMode;
+                    RefreshLayoutButtons();
+                    onSelectLayout(capturedMode);
+                };
+                layoutButtons.Add((btn, mode));
+                layoutGrid.Children.Add(btn);
+            }
+            RefreshLayoutButtons();
+            stack.Children.Add(layoutGrid);
+            stack.Children.Add(CreateDivider());
+        }
 
         PaperBackground activeBg = currentBg;
         double activeSpacing = currentSpacing <= 0 ? 28.0 : currentSpacing;
@@ -2153,6 +2302,7 @@ public static class DrawingToolUiBuilder
 
         SyncColorDot();
         RefreshTileVisuals();
+        AppLocalization.TranslateVisualTree(root);
         return root;
     }
 
@@ -2250,6 +2400,7 @@ public static class DrawingToolUiBuilder
         holdRow.Children.Add(lblStack);
         stack.Children.Add(holdRow);
 
+        AppLocalization.TranslateVisualTree(root);
         return root;
     }
 
@@ -2363,7 +2514,7 @@ public static class DrawingToolUiBuilder
         panel.Children.Add(iconHost);
         panel.Children.Add(new TextBlock
         {
-            Text = mode == CanvasSelectionMode.Lasso ? "Lasso" : "Select",
+            Text = AppLocalization.L(mode == CanvasSelectionMode.Lasso ? "Lasso" : "Select"),
             VerticalAlignment = VerticalAlignment.Center
         });
         return panel;
@@ -2457,6 +2608,7 @@ public static class DrawingToolUiBuilder
             menu.Items.Add(deleteItem);
         }
 
+        AppLocalization.TranslateVisualTree(menu);
         swatch.ContextMenu = menu;
     }
 
@@ -2876,6 +3028,195 @@ public static class DrawingToolUiBuilder
         Canvas.SetTop(lens, 9);
         c.Children.Add(lens);
         return new Viewbox { Width = size, Height = size, Child = c };
+    }
+
+    public static Border BuildStampsPopup(
+        IReadOnlyList<SavedStamp> stamps,
+        Action<SavedStamp> onInsertStamp,
+        Action<SavedStamp> onDeleteStamp,
+        bool canSaveSelection = false,
+        Action? onSaveSelectionAsStamp = null,
+        Action<SavedStamp>? onRenameStamp = null)
+    {
+        var root = CreatePopupChrome(width: 316);
+        var stack = new StackPanel { Margin = new Thickness(0, 6, 0, 8) };
+        root.Child = stack;
+
+        stack.Children.Add(new TextBlock
+        {
+            Text = "Saved Stamps",
+            Foreground = Brushes.White,
+            FontWeight = FontWeights.SemiBold,
+            FontSize = 13.5,
+            Margin = new Thickness(12, 4, 12, 6)
+        });
+
+        if (onSaveSelectionAsStamp != null)
+        {
+            var btnSaveSel = new Button
+            {
+                Content = "+ Save Selection as Stamp...",
+                Style = (Style)Application.Current.FindResource(canSaveSelection ? "OneNotePurpleOutlineButtonStyle" : "PopupOptionButtonStyle"),
+                IsEnabled = canSaveSelection,
+                Margin = new Thickness(12, 0, 12, 8),
+                Padding = new Thickness(10, 6, 10, 6),
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                ToolTip = canSaveSelection
+                    ? "Save the currently selected strokes as a reusable stamp"
+                    : "Select handwriting or shapes on the canvas first"
+            };
+            btnSaveSel.Click += (_, _) => onSaveSelectionAsStamp();
+            stack.Children.Add(btnSaveSel);
+        }
+
+        if (stamps.Count == 0)
+        {
+            stack.Children.Add(new TextBlock
+            {
+                Text = "No stamps saved yet. Select strokes on the canvas and click \"+ Save Selection as Stamp...\" or right-click them.",
+                Foreground = new SolidColorBrush(Color.FromRgb(180, 184, 194)),
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(12, 4, 12, 10)
+            });
+            AppLocalization.TranslateVisualTree(root);
+            return root;
+        }
+
+        var scroll = new ScrollViewer
+        {
+            MaxHeight = 320,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+        var grid = new System.Windows.Controls.Primitives.UniformGrid
+        {
+            Columns = 2,
+            Margin = new Thickness(10, 2, 10, 4)
+        };
+
+        foreach (var stamp in stamps)
+        {
+            var captured = stamp;
+            var card = new Border
+            {
+                Margin = new Thickness(4),
+                Padding = new Thickness(6),
+                CornerRadius = new CornerRadius(6),
+                Background = new SolidColorBrush(Color.FromRgb(42, 42, 48)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(82, 82, 92)),
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand
+            };
+
+            var cardGrid = new Grid();
+            cardGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(64) });
+            cardGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            // White paper thumbnail showing vector strokes
+            var thumbHost = new Border
+            {
+                Background = Brushes.White,
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(4),
+                Child = BuildStampThumbnail(stamp)
+            };
+            Grid.SetRow(thumbHost, 0);
+            cardGrid.Children.Add(thumbHost);
+
+            // Delete X button in top-right corner
+            var btnDel = new Button
+            {
+                Content = "✕",
+                Width = 18,
+                Height = 18,
+                FontSize = 10,
+                Padding = new Thickness(0),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 2, 2, 0),
+                Background = new SolidColorBrush(Color.FromArgb(190, 30, 30, 36)),
+                Foreground = Brushes.White,
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                ToolTip = "Delete stamp"
+            };
+            btnDel.Click += (_, e) =>
+            {
+                e.Handled = true;
+                onDeleteStamp(captured);
+            };
+            Grid.SetRow(btnDel, 0);
+            cardGrid.Children.Add(btnDel);
+
+            var nameLbl = new TextBlock
+            {
+                Text = stamp.Name,
+                Foreground = Brushes.White,
+                FontSize = 11.5,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 5, 0, 0)
+            };
+            Grid.SetRow(nameLbl, 1);
+            cardGrid.Children.Add(nameLbl);
+
+            card.Child = cardGrid;
+            card.MouseLeftButtonUp += (_, _) => onInsertStamp(captured);
+
+            var stampCtx = new ContextMenu();
+            if (Application.Current.TryFindResource("DarkContextMenuStyle") is Style dmStyle) stampCtx.Style = dmStyle;
+            var itemStyle = Application.Current.TryFindResource("DarkMenuItemStyle") as Style;
+            if (onRenameStamp != null)
+            {
+                var miRename = new MenuItem { Header = "Rename Stamp...", Style = itemStyle };
+                miRename.Click += (_, _) => onRenameStamp(captured);
+                stampCtx.Items.Add(miRename);
+            }
+            var miDelete = new MenuItem { Header = "Delete Stamp", Style = itemStyle };
+            miDelete.Click += (_, _) => onDeleteStamp(captured);
+            stampCtx.Items.Add(miDelete);
+            AppLocalization.TranslateVisualTree(stampCtx);
+            card.ContextMenu = stampCtx;
+
+            grid.Children.Add(card);
+        }
+
+        scroll.Content = grid;
+        stack.Children.Add(scroll);
+        AppLocalization.TranslateVisualTree(root);
+        return root;
+    }
+
+    private static UIElement BuildStampThumbnail(SavedStamp stamp)
+    {
+        double w = Math.Max(10.0, stamp.Width);
+        double h = Math.Max(10.0, stamp.Height);
+        var canvas = new Canvas { Width = w, Height = h };
+
+        foreach (var s in stamp.Strokes)
+        {
+            if (s.Points.Count < 2) continue;
+            var poly = new Polyline
+            {
+                Stroke = new SolidColorBrush(Color.FromArgb(
+                    (byte)((s.ColorArgb >> 24) & 0xFF),
+                    (byte)((s.ColorArgb >> 16) & 0xFF),
+                    (byte)((s.ColorArgb >> 8) & 0xFF),
+                    (byte)(s.ColorArgb & 0xFF))),
+                StrokeThickness = Math.Max(1.2, s.BaseWidth),
+                StrokeLineJoin = PenLineJoin.Round,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round
+            };
+            foreach (var p in s.Points)
+            {
+                poly.Points.Add(new Point(p.X, p.Y));
+            }
+            canvas.Children.Add(poly);
+        }
+
+        return new Viewbox { Stretch = Stretch.Uniform, Child = canvas };
     }
 
     private static Color BlendWithWhite(Color c, double amount)

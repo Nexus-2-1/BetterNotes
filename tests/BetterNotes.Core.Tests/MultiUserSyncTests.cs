@@ -783,4 +783,27 @@ public class MultiUserSyncTests
             try { Directory.Delete(root, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public void RunningStopwatch_EffectiveElapsedMs_NeverDoubleCountsAcrossSyncAndReload()
+    {
+        long startUtc = new DateTime(2026, 12, 26, 19, 0, 0, DateTimeKind.Utc).Ticks;
+        var sw = new CanvasStopwatch
+        {
+            Id = "sw-sync-test",
+            ElapsedMs = 30_000, // 30s accumulated before resuming
+            IsRunning = true,
+            RunStartUtcTicks = startUtc
+        };
+
+        long fiveMinLater = startUtc + TimeSpan.FromMinutes(5).Ticks;
+        long firstRead = sw.GetEffectiveElapsedMs(fiveMinLater);
+        long secondRead = sw.GetEffectiveElapsedMs(fiveMinLater);
+
+        // Must equal 5m 30s (330_000 ms) consistently without mutating ElapsedMs or double-counting!
+        Assert.Equal(330_000, firstRead);
+        Assert.Equal(330_000, secondRead);
+        Assert.Equal(30_000, sw.ElapsedMs);
+        Assert.Equal(startUtc, sw.RunStartUtcTicks);
+    }
 }

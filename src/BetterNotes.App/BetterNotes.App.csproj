@@ -8,7 +8,7 @@
     <UseWPF>true</UseWPF>
     <RootNamespace>BetterNotes.App</RootNamespace>
     <AssemblyName>BetterNotes</AssemblyName>
-    <Version>1.2.0</Version>
+    <Version>1.3.0</Version>
     <ApplicationIcon>Assets\BetterNotes.ico</ApplicationIcon>
     <StartupObject>BetterNotes.App.Program</StartupObject>
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
@@ -24,6 +24,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3179.45" />
     <PackageReference Include="PDFtoImage" Version="5.0.0" />
     <PackageReference Include="SkiaSharp.Views.WPF" Version="3.116.1" />
   </ItemGroup>

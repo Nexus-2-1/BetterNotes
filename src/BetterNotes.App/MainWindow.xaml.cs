@@ -210,6 +210,7 @@ public partial class MainWindow : Window
             });
         }
         ThemeManager.ApplyTheme(_appSettings.ThemeId);
+        AppLocalization.SetLanguage(_appSettings.LanguageCode);
         _searchIndexStore = new SearchIndexStore(Path.Combine(dbFolder, "search_index.db"));
         _pdfService = new PdfRenderService(assetId => _repository.EnsureEmbeddedPdfCached(assetId, _currentPage?.Id));
         _pdfTextService = new PdfTextService(
@@ -263,6 +264,14 @@ public partial class MainWindow : Window
         };
         _canvas.CopyLinkToPositionRequested += CopyLinkToCanvasPosition;
         _canvas.LinkPositionPicked += OnCanvasLinkPositionPicked;
+        _canvas.GraphShapeInserted += OnCanvasGraphShapeInserted;
+        _canvas.EditGraphLabelsRequested += OnCanvasEditGraphLabelsRequested;
+        _canvas.EditDateTimeFormatRequested += OnCanvasEditDateTimeFormatRequested;
+        _canvas.InsertSpaceCancelled += () => SetNonGalleryTool(CanvasTool.Select);
+        _canvas.SelectAllLayers = _appSettings.SelectAllLayers;
+        _canvas.EraseAllLayers = _appSettings.EraseAllLayers;
+        _canvas.SaveSelectedStrokesAsStampRequested += OnSaveSelectedStrokesAsStampRequested;
+        _canvas.CopyImageOcrTextRequested += img => _ = OnCopyImageOcrTextRequestedAsync(img);
         _canvas.RequestBeautifyHandwriting += targets => _ = OpenBeautifyHandwritingAsync(targets);
         _canvas.FreehandPenStrokeCompleted += OnFreehandPenStrokeCompleted;
         _canvas.ExternalOverlayHitTest = IsCanvasPointOverSiblingOverlay;
@@ -296,7 +305,8 @@ public partial class MainWindow : Window
             DefaultTodoContentScale = _appSettings.DefaultTodoContentScale,
             DefaultStopwatchWidth = _appSettings.DefaultStopwatchWidth,
             DefaultStopwatchHeight = _appSettings.DefaultStopwatchHeight,
-            DefaultStopwatchContentScale = _appSettings.DefaultStopwatchContentScale
+            DefaultStopwatchContentScale = _appSettings.DefaultStopwatchContentScale,
+            ResolveEmbeddedMediaPath = (assetId, fileName) => _repository.EnsureEmbeddedMediaCached(assetId, fileName, _currentPage?.Id)
         };
         _widgetsLayer.DocumentModified += OnCanvasDocumentModified;
         _widgetsLayer.TodoDefaultSizeChanged += (w, h, scale) =>
@@ -407,6 +417,7 @@ public partial class MainWindow : Window
         InitPageListHeaderVisuals();
         LoadDrawingToolGallery();
         ApplyNavigationLayout();
+        ApplyLocalization();
 
         App.ExternalNotesFileReceived += OnExternalNotesFileReceived;
         ContentRendered += (_, _) =>
@@ -455,7 +466,7 @@ public partial class MainWindow : Window
         });
         var addTxt = new TextBlock
         {
-            Text = "Add Page",
+            Text = AppLocalization.T("nav.add_page"),
             VerticalAlignment = VerticalAlignment.Center
         };
         addTxt.SetResourceReference(TextBlock.ForegroundProperty, "OneNotePurple");
@@ -481,7 +492,7 @@ public partial class MainWindow : Window
             });
             panel.Children.Add(new TextBlock
             {
-                Text = "Settings",
+                Text = AppLocalization.T("nav.settings"),
                 VerticalAlignment = VerticalAlignment.Center
             });
             return panel;
@@ -489,6 +500,96 @@ public partial class MainWindow : Window
 
         BtnSettings.Content = BuildSettingsLabel();
         BtnPagesSettings.Content = BuildSettingsLabel();
+    }
+
+    private void ApplyLocalization()
+    {
+        // Menu tabs
+        TabHome.Content = AppLocalization.T("tab.home");
+        TabInsert.Content = AppLocalization.T("tab.insert");
+        TabDraw.Content = AppLocalization.T("tab.draw");
+        TabView.Content = AppLocalization.T("tab.view");
+        TabText.Content = AppLocalization.T("tab.text");
+
+        // Search scope & placeholder
+        BtnScopePage.Content = AppLocalization.T("search.page");
+        BtnScopeSection.Content = AppLocalization.T("search.section");
+        BtnScopeNotebook.Content = AppLocalization.T("search.notebook");
+        TxtSearchPlaceholder.Text = _searchScope switch
+        {
+            SearchScope.Section => AppLocalization.T("search.placeholder.section"),
+            SearchScope.Notebook => AppLocalization.T("search.placeholder.notebook"),
+            _ => AppLocalization.T("search.placeholder.page")
+        };
+
+        // Draw ribbon
+        BtnToolPan.Content = AppLocalization.T("tool.pan");
+        BtnToolSelectText.Content = AppLocalization.L("I Select Text");
+        BtnToolText.Content = AppLocalization.T("tool.text");
+        BtnFocusPdf.Content = AppLocalization.T("tool.focus_pdf");
+        BtnInsertPdfQuick.Content = AppLocalization.T("tool.insert_pdf_quick");
+
+        // Insert ribbon
+        BtnInsertPdfTab.Content = AppLocalization.T("tool.insert_pdf");
+        BtnInsertTextNote.Content = AppLocalization.T("tool.text_note");
+        BtnInsertImage.Content = AppLocalization.T("tool.image");
+        BtnInsertEquation.Content = AppLocalization.T("tool.equation");
+        BtnInsertLink.Content = AppLocalization.T("tool.link");
+        BtnInsertEmoji.Content = AppLocalization.T("tool.emoji");
+        BtnInsertSnapshot.Content = AppLocalization.T("tool.snapshot");
+        BtnInsertTodo.Content = AppLocalization.T("tool.todo");
+        BtnInsertStopwatch.Content = AppLocalization.T("tool.stopwatch");
+        BtnInsertPage.Content = AppLocalization.T("tool.add_page_short");
+        BtnInsertSection.Content = AppLocalization.T("tool.add_section_short");
+        BtnInsertNotebook.Content = AppLocalization.T("tool.add_notebook_short");
+
+        // Home ribbon
+        BtnHomeUndo.Content = AppLocalization.T("tool.undo");
+        BtnHomeRedo.Content = AppLocalization.T("tool.redo");
+        BtnHomeTypeText.Content = AppLocalization.T("tool.type_text");
+        BtnHomePen.Content = AppLocalization.T("tool.pen");
+        BtnHomeAddPage.Content = AppLocalization.T("tool.add_page");
+        BtnHomeImport.Content = AppLocalization.T("tool.import");
+        BtnHomeExport.Content = AppLocalization.T("tool.export");
+
+        // View ribbon
+        BtnViewFullPage.Content = AppLocalization.T("tool.full_page");
+        BtnViewTogglePanes.Content = AppLocalization.T("tool.toggle_panes");
+        BtnLayoutSwitcher.Content = AppLocalization.T("tool.layout");
+        BtnViewFormatBg.Content = AppLocalization.T("tool.format_bg");
+        BtnViewZoomIn.Content = AppLocalization.T("tool.zoom_in");
+        BtnViewZoomOut.Content = AppLocalization.T("tool.zoom_out");
+        BtnViewResetZoom.Content = AppLocalization.T("tool.reset_view");
+        BtnViewFocusPdf.Content = AppLocalization.T("tool.focus_pdf");
+
+        // Sidebar buttons
+        BtnNavOpen.Content = AppLocalization.T("nav.open");
+        BtnNavNew.Content = AppLocalization.T("nav.new");
+        BtnNavNewSection.Content = AppLocalization.T("nav.new_section");
+        BtnRestoreSidebar.Content = AppLocalization.T("nav.notebooks");
+
+        InitSettingsButtonVisual();
+        InitPageListHeaderVisuals();
+        InitFormatBackgroundButtonVisual();
+        UpdateSelectionToolButtonVisual();
+        RebuildToolGallery();
+        AppLocalization.TranslateVisualTree(this);
+
+        if (_currentPage != null)
+        {
+            var localCreated = _currentPage.CreatedAtUtc.ToLocalTime();
+            TxtPageDate.Text = localCreated.ToString("D", AppLocalization.CurrentCulture);
+            TxtPageTime.Text = localCreated.ToString("HH:mm", AppLocalization.CurrentCulture);
+        }
+
+        if (!_hasUnsavedChanges)
+        {
+            TxtSaveStatus.Text = AppLocalization.T("status.saved");
+        }
+
+        _richTextFormatBar?.RefreshLocalization();
+        _canvas?.RefreshLocalization();
+        _widgetsLayer?.RefreshLocalization();
     }
 
     private void BtnSettings_Click(object sender, RoutedEventArgs e)
@@ -534,6 +635,7 @@ public partial class MainWindow : Window
                     InitSettingsButtonVisual();
                     InitRibbonActionIcons();
                     InitPageListHeaderVisuals();
+                    ApplyLocalization();
                     RefreshRibbonHighlights();
                     string activeQ = TxtSearchPages.Text?.Trim() ?? string.Empty;
                     if (!string.IsNullOrEmpty(activeQ))
@@ -654,7 +756,8 @@ public partial class MainWindow : Window
             Background = _appSettings.DefaultBackground,
             BackgroundSpacing = _appSettings.DefaultBackgroundSpacing,
             BackgroundLineColorArgb = _appSettings.DefaultBackgroundLineColorArgb,
-            PagePaperColorArgb = _appSettings.DefaultPagePaperColorArgb
+            PagePaperColorArgb = _appSettings.DefaultPagePaperColorArgb,
+            PageLayout = _appSettings.DefaultPageLayout
         };
     }
 
@@ -687,7 +790,7 @@ public partial class MainWindow : Window
     {
         var panel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         panel.Children.Add(new Border { Margin = new Thickness(0, 0, 6, 0), Child = DrawingToolUiBuilder.CreateFormatBackgroundIcon(16) });
-        panel.Children.Add(new TextBlock { Text = "Format Background ⌄", VerticalAlignment = VerticalAlignment.Center });
+        panel.Children.Add(new TextBlock { Text = AppLocalization.T("tool.format_bg"), VerticalAlignment = VerticalAlignment.Center });
         BtnFormatBackground.Content = panel;
     }
 
@@ -1648,10 +1751,10 @@ public partial class MainWindow : Window
     {
         return preset.Kind switch
         {
-            DrawingToolKind.Pen => $"Pen ({preset.Thickness:0.#} px, #{preset.ColorArgb:X8}) — Click again to customize • Drag left/right to reorder",
-            DrawingToolKind.Highlighter => $"Marker / Highlighter ({preset.Thickness:0.#} px, #{preset.ColorArgb:X8}) — Click again to customize • Drag left/right to reorder",
-            DrawingToolKind.Eraser => $"{preset.EraserMode} Eraser ({preset.Thickness:0.#} px) — Click again to customize • Drag left/right to reorder",
-            _ => "Drawing tool"
+            DrawingToolKind.Pen => $"{AppLocalization.L("Pen")} ({preset.Thickness:0.#} px, #{preset.ColorArgb:X8})",
+            DrawingToolKind.Highlighter => $"{AppLocalization.L("Marker / Highlighter")} ({preset.Thickness:0.#} px, #{preset.ColorArgb:X8})",
+            DrawingToolKind.Eraser => $"{AppLocalization.L(preset.EraserMode == EraserMode.Point ? "Point Eraser" : "Stroke Eraser")} ({preset.Thickness:0.#} px)",
+            _ => AppLocalization.L("Pen")
         };
     }
 
@@ -1768,6 +1871,13 @@ public partial class MainWindow : Window
                 ToolConfigPopup.IsOpen = false;
                 RemoveCustomPaletteColor(targetArgb, isMarker);
                 OpenToolConfigPopup(preset, anchor);
+            },
+            eraseAllLayers: _appSettings.EraseAllLayers,
+            onEraseAllLayersChanged: allLayers =>
+            {
+                _appSettings.EraseAllLayers = allLayers;
+                _canvas.EraseAllLayers = allLayers;
+                _repository.SaveAppSettings(_appSettings);
             });
         ToolConfigPopup.IsOpen = true;
     }
@@ -2182,21 +2292,21 @@ public partial class MainWindow : Window
     private ContextMenu BuildNotebookContextMenu(Notebook nb)
     {
         var ctx = new ContextMenu();
-        var miNewSec = new MenuItem { Header = "New Section" };
+        var miNewSec = new MenuItem { Header = AppLocalization.T("ctx.new_section") };
         miNewSec.Click += (_, _) => CreateSectionInNotebook(nb);
-        var miColor = new MenuItem { Header = "Change Colour..." };
+        var miColor = new MenuItem { Header = AppLocalization.T("ctx.change_color") };
         miColor.Click += (_, _) => ChangeNotebookColor(nb);
-        var miShowExplorer = new MenuItem { Header = "Show in Explorer" };
+        var miShowExplorer = new MenuItem { Header = AppLocalization.T("ctx.show_explorer") };
         miShowExplorer.Click += (_, _) => ShowNotebookInExplorer(nb);
-        var miExport = new MenuItem { Header = "Export Notebook..." };
+        var miExport = new MenuItem { Header = AppLocalization.T("ctx.export_notebook") };
         miExport.Click += (_, _) => _ = OpenExportDialogForScopeAsync(nb, null, null, ExportScope.Notebook);
-        var miRename = new MenuItem { Header = "Rename Notebook" };
+        var miRename = new MenuItem { Header = AppLocalization.T("ctx.rename_notebook") };
         miRename.Click += (_, _) => RenameNotebook(nb);
-        var miUnlink = new MenuItem { Header = "Remove from List" };
+        var miUnlink = new MenuItem { Header = AppLocalization.T("ctx.remove_list") };
         miUnlink.Click += (_, _) => UnlinkNotebook(nb);
         var miDelete = new MenuItem
         {
-            Header = "Delete Notebook File",
+            Header = AppLocalization.T("ctx.delete_notebook"),
             Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113))
         };
         miDelete.Click += (_, _) => DeleteNotebook(nb);
@@ -2545,15 +2655,15 @@ public partial class MainWindow : Window
         };
 
         var ctx = new ContextMenu();
-        var miRename = new MenuItem { Header = "Rename Section" };
+        var miRename = new MenuItem { Header = AppLocalization.T("ctx.rename_section") };
         miRename.Click += (_, _) => RenameSection(sec);
-        var miColor = new MenuItem { Header = "Change Colour..." };
+        var miColor = new MenuItem { Header = AppLocalization.T("ctx.change_color") };
         miColor.Click += (_, _) => ChangeSectionColor(sec);
-        var miExportSec = new MenuItem { Header = "Export Section..." };
+        var miExportSec = new MenuItem { Header = AppLocalization.T("ctx.export_section") };
         miExportSec.Click += (_, _) => _ = OpenExportDialogForScopeAsync(nb, sec, null, ExportScope.Section);
         var miDelete = new MenuItem
         {
-            Header = "Delete Section",
+            Header = AppLocalization.T("ctx.delete_section"),
             Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113))
         };
         miDelete.Click += (_, _) => DeleteSection(nb, sec);
@@ -3457,12 +3567,13 @@ public partial class MainWindow : Window
 
         var miDel = new MenuItem
         {
-            Header = isMulti ? $"Delete {selCount} Pages" : "Delete Page",
+            Header = isMulti ? $"{AppLocalization.T("ctx.delete_page")} ({selCount})" : AppLocalization.T("ctx.delete_page"),
             InputGestureText = "Del",
             Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113))
         };
         miDel.Click += (_, _) => _ = DeletePagesAsync(selectedPages);
         ctx.Items.Add(miDel);
+        AppLocalization.TranslateVisualTree(ctx);
     }
 
     private void RenamePageViaPrompt(NotePage page)
@@ -3770,8 +3881,8 @@ public partial class MainWindow : Window
         {
             TxtPageTitle.Text = _currentPage.Title;
             var localCreated = _currentPage.CreatedAtUtc.ToLocalTime();
-            TxtPageDate.Text = localCreated.ToString("dddd, d. MMMM yyyy", CultureInfo.CurrentCulture);
-            TxtPageTime.Text = localCreated.ToString("HH:mm", CultureInfo.CurrentCulture);
+            TxtPageDate.Text = localCreated.ToString("D", AppLocalization.CurrentCulture);
+            TxtPageTime.Text = localCreated.ToString("HH:mm", AppLocalization.CurrentCulture);
             TxtWindowTitle.Text = $"{_currentPage.Title}  -  BetterNotes";
 
             var doc = preloadedDoc ?? _repository.LoadPageDocument(_currentPage.Id);
@@ -4262,13 +4373,22 @@ public partial class MainWindow : Window
     {
         AddToolPopup.IsOpen = false;
         ToolConfigPopup.PlacementTarget = anchor;
-        ToolConfigPopup.Child = DrawingToolUiBuilder.BuildSelectionModePopup(_canvas.SelectionMode, mode =>
-        {
-            ToolConfigPopup.IsOpen = false;
-            _deviceToolState.SetSelectionModeForActiveDevice(mode);
-            _canvas.SelectionMode = mode;
-            UpdateSelectionToolButtonVisual();
-        });
+        ToolConfigPopup.Child = DrawingToolUiBuilder.BuildSelectionModePopup(
+            _canvas.SelectionMode,
+            mode =>
+            {
+                ToolConfigPopup.IsOpen = false;
+                _deviceToolState.SetSelectionModeForActiveDevice(mode);
+                _canvas.SelectionMode = mode;
+                UpdateSelectionToolButtonVisual();
+            },
+            selectAllLayers: _appSettings.SelectAllLayers,
+            onSelectAllLayersChanged: allLayers =>
+            {
+                _appSettings.SelectAllLayers = allLayers;
+                _canvas.SelectAllLayers = allLayers;
+                _repository.SaveAppSettings(_appSettings);
+            });
         ToolConfigPopup.IsOpen = true;
     }
 
@@ -4560,9 +4680,9 @@ public partial class MainWindow : Window
     {
         var mode = _canvas.SelectionMode;
         BtnToolSelect.Content = DrawingToolUiBuilder.BuildSelectionToolButtonContent(mode);
-        BtnToolSelect.ToolTip = mode == CanvasSelectionMode.Lasso
+        BtnToolSelect.ToolTip = AppLocalization.L(mode == CanvasSelectionMode.Lasso
             ? "Lasso Select (4) — Draw a shape to select completely surrounded objects (Click ⌄ for Rectangle)"
-            : "Rectangle Select (4) — Drag a rectangle to select objects (Click ⌄ for Lasso)";
+            : "Rectangle Select (4) — Drag a rectangle to select objects (Click ⌄ for Lasso)");
     }
 
     private void BtnLineStyle_Click(object sender, RoutedEventArgs e)
@@ -4789,6 +4909,12 @@ public partial class MainWindow : Window
                     SaveCurrentPageNow(commitTextEdit: false);
                     OpenFormatBackgroundPopup(anchor);
                 }
+            },
+            currentLayout: doc.PageLayout,
+            onSelectLayout: layout =>
+            {
+                _canvas.SetPageLayout(layout);
+                SaveCurrentPageNow(commitTextEdit: false);
             });
         ToolConfigPopup.IsOpen = true;
     }
@@ -5146,7 +5272,7 @@ public partial class MainWindow : Window
             return kind switch
             {
                 DroppedFileKind.OneNote or DroppedFileKind.BetterNotes => true,
-                DroppedFileKind.Pdf or DroppedFileKind.Image => _currentPage != null,
+                DroppedFileKind.Pdf or DroppedFileKind.Image or DroppedFileKind.Video or DroppedFileKind.Audio => _currentPage != null,
                 _ => false
             };
         });
@@ -5221,6 +5347,15 @@ public partial class MainWindow : Window
                         {
                             imageDropIndex++;
                         }
+                    }
+                    break;
+
+                case DroppedFileKind.Video:
+                case DroppedFileKind.Audio:
+                    if (_currentPage != null)
+                    {
+                        CloseSettingsView();
+                        InsertLocalMediaFile(file, DropFileClassifier.Classify(file) == DroppedFileKind.Audio ? MediaItemKind.Audio : MediaItemKind.Video);
                     }
                     break;
             }
@@ -6074,9 +6209,9 @@ public partial class MainWindow : Window
 
         TxtSearchPlaceholder.Text = scope switch
         {
-            SearchScope.Section => "Search section (PDF, text & handwriting)...",
-            SearchScope.Notebook => "Search notebook (PDF, text & handwriting)...",
-            _ => "Search page (PDF, text & handwriting)..."
+            SearchScope.Section => AppLocalization.T("search.placeholder.section"),
+            SearchScope.Notebook => AppLocalization.T("search.placeholder.notebook"),
+            _ => AppLocalization.T("search.placeholder.page")
         };
 
         string query = TxtSearchPages.Text?.Trim() ?? string.Empty;
@@ -6437,6 +6572,11 @@ public partial class MainWindow : Window
         if (e.Key == Key.Escape && SettingsHost.Visibility == Visibility.Visible)
         {
             CloseSettingsView();
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.Escape && _canvas.CancelActiveModesOnEscape())
+        {
             e.Handled = true;
             return;
         }
@@ -7244,6 +7384,233 @@ public partial class MainWindow : Window
         _widgetsLayer.AddStopwatchAtViewportCenter();
     }
 
+    private void BtnInsertDateTime_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentPage == null) return;
+        CloseSettingsView();
+        var dlg = new DateTimeInsertDialog(this);
+        dlg.ShowDialog();
+        if (dlg.Confirmed)
+        {
+            _canvas.InsertDateTimeStampAtViewportCenter(dlg.SelectedFormat, dlg.AutoUpdateLive);
+        }
+    }
+
+    private void BtnStamps_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentPage == null) return;
+        CloseSettingsView();
+        var anchor = sender as UIElement ?? BtnStampsDraw;
+        OpenStampsPopup(anchor);
+    }
+
+    private void OpenStampsPopup(UIElement anchor)
+    {
+        AddToolPopup.IsOpen = false;
+        ToolConfigPopup.PlacementTarget = anchor;
+        var selectedStrokes = _canvas.GetSelectedStrokes();
+        ToolConfigPopup.Child = DrawingToolUiBuilder.BuildStampsPopup(
+            _appSettings.SavedStamps,
+            onInsertStamp: stamp =>
+            {
+                ToolConfigPopup.IsOpen = false;
+                _canvas.BeginStampPlacement(stamp);
+                ShowTransientStatus(AppLocalization.L("Click on the page to place stamp (Esc to cancel)"));
+            },
+            onDeleteStamp: stamp =>
+            {
+                _appSettings.SavedStamps.RemoveAll(s => s.Id == stamp.Id);
+                _repository.SaveAppSettings(_appSettings);
+                OpenStampsPopup(anchor);
+            },
+            canSaveSelection: selectedStrokes.Count > 0,
+            onSaveSelectionAsStamp: () =>
+            {
+                ToolConfigPopup.IsOpen = false;
+                OnSaveSelectedStrokesAsStampRequested(selectedStrokes);
+            },
+            onRenameStamp: stamp =>
+            {
+                ToolConfigPopup.IsOpen = false;
+                string? newName = AppDialog.PromptText(this, "Rename Stamp", "Enter a new name for this stamp:", stamp.Name);
+                if (!string.IsNullOrWhiteSpace(newName))
+                {
+                    stamp.Name = newName.Trim();
+                    _repository.SaveAppSettings(_appSettings);
+                    OpenStampsPopup(anchor);
+                }
+            });
+        ToolConfigPopup.IsOpen = true;
+    }
+
+    private void OnCanvasEditDateTimeFormatRequested(TextNote note)
+    {
+        var dlg = new DateTimeInsertDialog(this, note.DateTimeFormat, note.AutoUpdateDateTime, isEditingExisting: true);
+        dlg.ShowDialog();
+        if (dlg.Confirmed)
+        {
+            _canvas.UpdateDateTimeNoteFormat(note, dlg.SelectedFormat, dlg.AutoUpdateLive);
+        }
+    }
+
+    private void OnSaveSelectedStrokesAsStampRequested(IReadOnlyList<InkStroke> strokes)
+    {
+        if (strokes.Count == 0) return;
+        string? name = AppDialog.PromptText(this, "Save Stamp", "Name this stamp (e.g. Signature, Checkmark, Formula):", "My Stamp");
+        if (string.IsNullOrWhiteSpace(name)) return;
+
+        double minX = double.PositiveInfinity, minY = double.PositiveInfinity;
+        double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity;
+        foreach (var s in strokes)
+        {
+            s.RecalculateBounds();
+            if (s.Bounds.Left < minX) minX = s.Bounds.Left;
+            if (s.Bounds.Top < minY) minY = s.Bounds.Top;
+            if (s.Bounds.Right > maxX) maxX = s.Bounds.Right;
+            if (s.Bounds.Bottom > maxY) maxY = s.Bounds.Bottom;
+        }
+        if (double.IsPositiveInfinity(minX)) return;
+
+        var normalized = new List<InkStroke>(strokes.Count);
+        foreach (var src in strokes)
+        {
+            var copy = new InkStroke
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Tool = src.Tool,
+                LineStyle = src.LineStyle,
+                ShapeKind = src.ShapeKind,
+                ColorArgb = src.ColorArgb,
+                FillColorArgb = src.FillColorArgb,
+                BaseWidth = src.BaseWidth,
+                Points = src.Points.Select(p => new InkPoint(p.X - minX, p.Y - minY, p.Pressure)).ToList(),
+                SubPaths = src.SubPaths?.Select(sp => sp.Select(p => new InkPoint(p.X - minX, p.Y - minY, p.Pressure)).ToList()).ToList()
+            };
+            copy.RecalculateBounds();
+            normalized.Add(copy);
+        }
+
+        _appSettings.SavedStamps.Add(new SavedStamp
+        {
+            Name = name.Trim(),
+            Width = Math.Max(10.0, maxX - minX),
+            Height = Math.Max(10.0, maxY - minY),
+            Strokes = normalized
+        });
+        _repository.SaveAppSettings(_appSettings);
+        ShowTransientStatus($"Saved stamp \"{name.Trim()}\"");
+    }
+
+    private void OnCanvasGraphShapeInserted(CanvasShapeKind kind, InkStroke graphStroke)
+    {
+        var dlg = new GraphLabelsDialog(this, kind, graphStroke);
+        dlg.ShowDialog();
+        if (dlg.Applied)
+        {
+            _canvas.ReplaceGraphLabelsAndTicks(graphStroke, dlg.GeneratedNotes, dlg.GeneratedTicks);
+        }
+    }
+
+    private void OnCanvasEditGraphLabelsRequested(InkStroke graphStroke)
+    {
+        var dlg = new GraphLabelsDialog(this, graphStroke.ShapeKind, graphStroke);
+        dlg.ShowDialog();
+        if (dlg.Applied)
+        {
+            _canvas.ReplaceGraphLabelsAndTicks(graphStroke, dlg.GeneratedNotes, dlg.GeneratedTicks);
+        }
+    }
+
+    private async Task OnCopyImageOcrTextRequestedAsync(ImagePlacement img)
+    {
+        if (string.IsNullOrWhiteSpace(img.EmbeddedAssetId)) return;
+        ShowTransientStatus("Recognizing text in image...");
+        var bytes = CanvasRenderer.EmbeddedImageBytesResolver?.Invoke(img.EmbeddedAssetId);
+        var result = await ImageOcrService.Shared.RecognizeAsync(img.EmbeddedAssetId, bytes);
+        if (string.IsNullOrWhiteSpace(result.FullText))
+        {
+            ShowTransientStatus("No text detected in image");
+            return;
+        }
+        try
+        {
+            Clipboard.SetText(result.FullText);
+            ShowTransientStatus("Copied text from image to clipboard");
+        }
+        catch { }
+    }
+
+    private void BtnInsertMedia_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentPage == null) return;
+        CloseSettingsView();
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Insert Video or Audio File",
+            Filter = "Media Files (*.mp4;*.wmv;*.mov;*.avi;*.mkv;*.webm;*.mp3;*.wav;*.m4a;*.wma;*.aac;*.ogg;*.flac)|*.mp4;*.wmv;*.mov;*.avi;*.mkv;*.webm;*.mp3;*.wav;*.m4a;*.wma;*.aac;*.ogg;*.flac|Video Files|*.mp4;*.wmv;*.mov;*.avi;*.mkv;*.webm|Audio Files|*.mp3;*.wav;*.m4a;*.wma;*.aac;*.ogg;*.flac|All Files|*.*"
+        };
+        if (dlg.ShowDialog(this) != true || !File.Exists(dlg.FileName)) return;
+
+        var kind = DropFileClassifier.Classify(dlg.FileName) == DroppedFileKind.Audio
+            ? MediaItemKind.Audio
+            : MediaItemKind.Video;
+        InsertLocalMediaFile(dlg.FileName, kind);
+    }
+
+    private void InsertLocalMediaFile(string filePath, MediaItemKind kind)
+    {
+        if (_currentPage == null || !File.Exists(filePath)) return;
+        try
+        {
+            string? assetId = _repository.EmbedPdfForPage(_currentPage.Id, filePath);
+            if (string.IsNullOrWhiteSpace(assetId))
+            {
+                AppDialog.ShowError(this, "Insert Media", "Could not embed media file into the notebook.");
+                return;
+            }
+            string fileName = Path.GetFileName(filePath);
+            var item = new CanvasMediaItem
+            {
+                Kind = kind,
+                Title = Path.GetFileNameWithoutExtension(filePath),
+                FileName = fileName,
+                EmbeddedAssetId = assetId,
+                Width = kind == MediaItemKind.Audio ? 320 : 420,
+                Height = kind == MediaItemKind.Audio ? 116 : 265
+            };
+            _widgetsLayer.AddMediaItemAtViewportCenter(item);
+            SaveCurrentPageNow(commitTextEdit: false);
+        }
+        catch (Exception ex)
+        {
+            AppDialog.ShowError(this, "Insert Media", $"Could not embed media file:\n{ex.Message}");
+        }
+    }
+
+    private void BtnInsertYouTube_Click(object sender, RoutedEventArgs e)
+    {
+        if (_currentPage == null) return;
+        CloseSettingsView();
+        string? url = AppDialog.PromptText(this, "Insert YouTube Video", "Paste a YouTube video link (youtube.com or youtu.be):", "https://www.youtube.com/watch?v=");
+        if (string.IsNullOrWhiteSpace(url)) return;
+        url = url.Trim();
+
+        string title = YouTubeUrlHelper.TryExtractVideoId(url, out string vidId)
+            ? $"YouTube ({vidId})"
+            : "External Video";
+
+        var item = new CanvasMediaItem
+        {
+            Kind = MediaItemKind.YouTube,
+            Title = title,
+            SourceUrl = url,
+            Width = 440,
+            Height = 290
+        };
+        _widgetsLayer.AddMediaItemAtViewportCenter(item);
+        SaveCurrentPageNow(commitTextEdit: false);
+    }
+
     private bool IsCanvasPointOverSiblingOverlay(Point canvasLocalPt, InputDeviceKind device, CanvasTool? toolOverride)
     {
         if (_widgetsLayer.HitTestPoint(_canvas, canvasLocalPt))
@@ -7569,6 +7936,7 @@ public partial class MainWindow : Window
         sp.Children.Add(btnNormal);
         sp.Children.Add(btnPlain);
         card.Child = sp;
+        AppLocalization.TranslateVisualTree(card);
         ToolConfigPopup.Child = card;
         ToolConfigPopup.IsOpen = true;
     }
@@ -7689,6 +8057,7 @@ public partial class MainWindow : Window
         sp.Children.Add(pgGrid);
 
         card.Child = sp;
+        AppLocalization.TranslateVisualTree(card);
         ToolConfigPopup.Child = card;
         ToolConfigPopup.IsOpen = true;
     }
@@ -7963,15 +8332,15 @@ public partial class MainWindow : Window
             };
 
             var ctx = new ContextMenu();
-            var miRename = new MenuItem { Header = "Rename Section" };
+            var miRename = new MenuItem { Header = AppLocalization.T("ctx.rename_section") };
             miRename.Click += (_, _) => RenameSection(capturedSec);
-            var miColor = new MenuItem { Header = "Change Colour..." };
+            var miColor = new MenuItem { Header = AppLocalization.T("ctx.change_color") };
             miColor.Click += (_, _) => ChangeSectionColor(capturedSec);
-            var miExport = new MenuItem { Header = "Export Section..." };
+            var miExport = new MenuItem { Header = AppLocalization.T("ctx.export_section") };
             miExport.Click += (_, _) => _ = OpenExportDialogForScopeAsync(capturedNb, capturedSec, null, ExportScope.Section);
             var miDelete = new MenuItem
             {
-                Header = "Delete Section",
+                Header = AppLocalization.T("ctx.delete_section"),
                 Foreground = new SolidColorBrush(Color.FromRgb(248, 113, 113))
             };
             miDelete.Click += (_, _) => DeleteSection(capturedNb, capturedSec);
@@ -8059,6 +8428,7 @@ public partial class MainWindow : Window
         sp.Children.Add(btnNew);
 
         card.Child = sp;
+        AppLocalization.TranslateVisualTree(card);
         ToolConfigPopup.Child = card;
         ToolConfigPopup.IsOpen = true;
     }
