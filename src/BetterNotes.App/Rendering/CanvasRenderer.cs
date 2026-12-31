@@ -917,7 +917,8 @@ public sealed class CanvasRenderer
                 activeHigh,
                 selectedStrokeIds,
                 zoom,
-                MatchesLayer);
+                MatchesLayer,
+                document);
 
             for (int i = 0; i < document.Strokes.Count; i++)
             {
@@ -952,6 +953,30 @@ public sealed class CanvasRenderer
         return (totalStrokes, totalPdfPages);
     }
 
+    private static bool IsDarkPaper(uint paperArgb)
+    {
+        uint effective = paperArgb == 0 ? 0xFFFFFFFFu : paperArgb;
+        byte r = (byte)((effective >> 16) & 0xFF);
+        byte g = (byte)((effective >> 8) & 0xFF);
+        byte b = (byte)(effective & 0xFF);
+        return (0.299 * r + 0.587 * g + 0.114 * b) < 128.0;
+    }
+
+    private static bool StrokeOverlapsPdfOrImage(InkStroke s, PageDocument? document)
+    {
+        if (document == null) return false;
+        var b = s.Bounds;
+        for (int i = 0; i < document.PdfPlacements.Count; i++)
+        {
+            if (document.PdfPlacements[i].GetTotalBounds().Intersects(b)) return true;
+        }
+        for (int i = 0; i < document.Images.Count; i++)
+        {
+            if (document.Images[i].Bounds.Intersects(b)) return true;
+        }
+        return false;
+    }
+
     internal static int DrawHighlighterStrokes(
         SKCanvas canvas,
         IReadOnlyList<InkStroke> strokes,
@@ -959,10 +984,12 @@ public sealed class CanvasRenderer
         InkStroke? activeHighlighter = null,
         IReadOnlySet<string>? selectedStrokeIds = null,
         double zoom = 1.0,
-        Func<string?, bool>? layerFilter = null)
+        Func<string?, bool>? layerFilter = null,
+        PageDocument? document = null)
     {
-        List<uint>? colorOrder = null;
-        Dictionary<uint, List<InkStroke>>? groups = null;
+        bool darkPaper = document != null && IsDarkPaper(document.PagePaperColorArgb);
+        List<(uint Argb, bool UseMultiply)>? groupOrder = null;
+        Dictionary<(uint Argb, bool UseMultiply), List<InkStroke>>? groups = null;
         int totalRendered = 0;
 
         void AddVisible(InkStroke s)
@@ -972,13 +999,19 @@ public sealed class CanvasRenderer
                 DrawSelectedStrokeHalo(canvas, s, zoom);
             }
 
-            colorOrder ??= [];
+            // Use Multiply blending over light paper, PDFs, and images so dark text/formulas stay
+            // crisp and jet-black on top of the highlighter (as if the marker is behind the content).
+            // Fall back to SrcOver only on dark paper outside PDFs/images so markers remain visible.
+            bool useMultiply = !darkPaper || StrokeOverlapsPdfOrImage(s, document);
+            var key = (s.ColorArgb, useMultiply);
+
+            groupOrder ??= [];
             groups ??= [];
-            if (!groups.TryGetValue(s.ColorArgb, out var list))
+            if (!groups.TryGetValue(key, out var list))
             {
                 list = [];
-                groups[s.ColorArgb] = list;
-                colorOrder.Add(s.ColorArgb);
+                groups[key] = list;
+                groupOrder.Add(key);
             }
             list.Add(s);
             totalRendered++;
@@ -998,27 +1031,28 @@ public sealed class CanvasRenderer
             AddVisible(activeHighlighter);
         }
 
-        if (colorOrder == null || groups == null)
+        if (groupOrder == null || groups == null)
         {
             return 0;
         }
 
-        for (int c = 0; c < colorOrder.Count; c++)
+        for (int c = 0; c < groupOrder.Count; c++)
         {
-            uint argb = colorOrder[c];
-            var group = groups[argb];
+            var key = groupOrder[c];
+            var group = groups[key];
+            var blendMode = key.UseMultiply ? SKBlendMode.Multiply : SKBlendMode.SrcOver;
 
             // Fast zero-overhead path: single visible stroke of this color needs no offscreen layer
             if (group.Count == 1)
             {
-                DrawStroke(canvas, group[0]);
+                DrawStroke(canvas, group[0], blendMode: blendMode);
                 continue;
             }
 
             // Draw closed-shape interior fills before the marker outline SaveLayer so fill opacity stays exact
             for (int i = 0; i < group.Count; i++)
             {
-                DrawShapeFill(canvas, group[i]);
+                DrawShapeFill(canvas, group[i], blendMode);
             }
 
             // Compute tight clipped bounds in world coordinates so SaveLayer only allocates the visible overlap area
@@ -1039,12 +1073,12 @@ public sealed class CanvasRenderer
             float cb = (float)Math.Min(maxB, visibleWorld.Bottom);
             if (cr <= cl || cb <= ct) continue;
 
-            byte alpha = (byte)((argb >> 24) & 0xFF);
+            byte alpha = (byte)((key.Argb >> 24) & 0xFF);
             var layerBounds = new SKRect(cl, ct, cr, cb);
             using var layerPaint = new SKPaint
             {
                 Color = new SKColor(255, 255, 255, alpha),
-                BlendMode = SKBlendMode.SrcOver
+                BlendMode = blendMode
             };
 
             canvas.SaveLayer(layerBounds, layerPaint);
@@ -1058,7 +1092,7 @@ public sealed class CanvasRenderer
         return totalRendered;
     }
 
-    internal static void DrawShapeFill(SKCanvas canvas, InkStroke stroke)
+    internal static void DrawShapeFill(SKCanvas canvas, InkStroke stroke, SKBlendMode blendMode = SKBlendMode.SrcOver)
     {
         if (!stroke.IsClosedShape || (stroke.FillColorArgb >> 24) == 0 || stroke.Points.Count < 3)
         {
@@ -1079,12 +1113,12 @@ public sealed class CanvasRenderer
             Color = new SKColor(stroke.FillColorArgb),
             Style = SKPaintStyle.Fill,
             IsAntialias = true,
-            BlendMode = SKBlendMode.SrcOver
+            BlendMode = blendMode
         };
         canvas.DrawPath(fillPath, fillPaint);
     }
 
-    internal static void DrawStroke(SKCanvas canvas, InkStroke stroke, bool forceOpaqueSrcOver = false)
+    internal static void DrawStroke(SKCanvas canvas, InkStroke stroke, bool forceOpaqueSrcOver = false, SKBlendMode blendMode = SKBlendMode.SrcOver)
     {
         var pts = stroke.Points;
         if (pts.Count == 0)
@@ -1095,7 +1129,7 @@ public sealed class CanvasRenderer
         // For closed shapes with a fill color, paint the fill first underneath the pen/marker outline
         if (!forceOpaqueSrcOver && stroke.IsClosedShape && (stroke.FillColorArgb >> 24) > 0)
         {
-            DrawShapeFill(canvas, stroke);
+            DrawShapeFill(canvas, stroke, blendMode);
         }
 
         var color = new SKColor(stroke.ColorArgb);
@@ -1105,7 +1139,7 @@ public sealed class CanvasRenderer
             IsAntialias = true,
             StrokeCap = SKStrokeCap.Round,
             StrokeJoin = SKStrokeJoin.Round,
-            BlendMode = SKBlendMode.SrcOver
+            BlendMode = forceOpaqueSrcOver ? SKBlendMode.SrcOver : blendMode
         };
 
         if (pts.Count == 1)
@@ -1709,7 +1743,23 @@ public sealed class CanvasRenderer
             }
             if (skImg != null)
             {
-                canvas.DrawImage(skImg, dest, sampling);
+                double cl = Math.Clamp(img.CropLeft, 0.0, 0.98);
+                double ct = Math.Clamp(img.CropTop, 0.0, 0.98);
+                double cr = Math.Clamp(img.CropRight, cl + 0.02, 1.0);
+                double cb = Math.Clamp(img.CropBottom, ct + 0.02, 1.0);
+                if (cl > 0.0005 || ct > 0.0005 || cr < 0.9995 || cb < 0.9995)
+                {
+                    var src = new SKRect(
+                        (float)(cl * skImg.Width),
+                        (float)(ct * skImg.Height),
+                        (float)(cr * skImg.Width),
+                        (float)(cb * skImg.Height));
+                    canvas.DrawImage(skImg, src, dest, sampling);
+                }
+                else
+                {
+                    canvas.DrawImage(skImg, dest, sampling);
+                }
             }
             else
             {

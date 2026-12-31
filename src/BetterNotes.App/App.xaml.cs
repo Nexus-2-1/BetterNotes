@@ -11,6 +11,8 @@ namespace BetterNotes.App;
 public partial class App : Application
 {
     private const string PipeName = "BetterNotes.OpenNotesPipe.v1";
+    private const string ActivateCommand = "__BETTERNOTES_ACTIVATE__";
+    internal const string ExternalSyncCommandPrefix = "__BETTERNOTES_SYNC__:";
 
     private static readonly List<string> PendingStartupFiles = [];
     private static readonly object EmergencyFlushLock = new();
@@ -20,6 +22,8 @@ public partial class App : Application
     private static bool _splashClosed;
 
     public static event Action<string>? ExternalNotesFileReceived;
+    public static event Action? ActivateWindowRequested;
+    public static event Action<string>? ExternalSyncRequested;
 
     internal static void RegisterEmergencyFlush(Action flushAction)
     {
@@ -168,13 +172,14 @@ public partial class App : Application
         base.OnExit(e);
     }
 
-    internal static bool TryForwardFilesToRunningInstance(IReadOnlyList<string> filePaths)
+    internal static bool TryActivateOrForwardToRunningInstance(IReadOnlyList<string> filePaths)
     {
         try
         {
             using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out, PipeOptions.None);
-            client.Connect(timeout: 350);
+            client.Connect(timeout: 500);
             using var writer = new StreamWriter(client, Encoding.UTF8, leaveOpen: false);
+            writer.WriteLine(ActivateCommand);
             foreach (var path in filePaths)
             {
                 writer.WriteLine(path);
@@ -185,6 +190,22 @@ public partial class App : Application
         catch
         {
             return false;
+        }
+    }
+
+    internal static void NotifyRunningInstanceExternalChange(string? pageId = null)
+    {
+        try
+        {
+            using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out, PipeOptions.None);
+            client.Connect(timeout: 250);
+            using var writer = new StreamWriter(client, Encoding.UTF8, leaveOpen: false);
+            writer.WriteLine(ExternalSyncCommandPrefix + (pageId ?? string.Empty));
+            writer.Flush();
+        }
+        catch
+        {
+            // Running GUI instance not open — ignore cleanly
         }
     }
 
@@ -210,7 +231,23 @@ public partial class App : Application
                     using var reader = new StreamReader(server, Encoding.UTF8);
                     while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
                     {
-                        string path = line.Trim().Trim('"');
+                        string trimmed = line.Trim();
+                        if (string.IsNullOrEmpty(trimmed)) continue;
+
+                        if (string.Equals(trimmed, ActivateCommand, StringComparison.Ordinal))
+                        {
+                            _ = Dispatcher.BeginInvoke(() => ActivateWindowRequested?.Invoke());
+                            continue;
+                        }
+
+                        if (trimmed.StartsWith(ExternalSyncCommandPrefix, StringComparison.Ordinal))
+                        {
+                            string pageId = trimmed[ExternalSyncCommandPrefix.Length..].Trim();
+                            _ = Dispatcher.BeginInvoke(() => ExternalSyncRequested?.Invoke(pageId));
+                            continue;
+                        }
+
+                        string path = trimmed.Trim('"');
                         if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
                         {
                             _ = Dispatcher.BeginInvoke(() => ExternalNotesFileReceived?.Invoke(path));

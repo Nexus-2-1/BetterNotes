@@ -54,6 +54,12 @@ public sealed class EquationEditorDialog : Window
     private readonly Image _previewImage;
     private double _fontSize;
     private uint _colorArgb;
+    private readonly string _fontFamily;
+    private readonly bool _bold;
+    private readonly bool _italic;
+    private readonly bool _underline;
+    private readonly bool _strikethrough;
+    private readonly uint _highlightArgb;
 
     public string ResultLatex { get; private set; } = string.Empty;
     public double ResultFontSize => _fontSize;
@@ -63,11 +69,23 @@ public sealed class EquationEditorDialog : Window
         Window? owner,
         string initialLatex = "",
         double initialFontSize = 24.0,
-        uint initialColorArgb = 0xFF1E293Bu)
+        uint initialColorArgb = 0xFF1E293Bu,
+        string? initialFontFamily = null,
+        bool initialBold = false,
+        bool initialItalic = false,
+        bool initialUnderline = false,
+        bool initialStrikethrough = false,
+        uint initialHighlightArgb = 0)
     {
         Owner = owner;
         _fontSize = initialFontSize > 8 ? initialFontSize : 24.0;
         _colorArgb = initialColorArgb == 0 ? 0xFF1E293Bu : initialColorArgb;
+        _fontFamily = string.IsNullOrWhiteSpace(initialFontFamily) ? "Cambria Math" : initialFontFamily;
+        _bold = initialBold;
+        _italic = initialItalic;
+        _underline = initialUnderline;
+        _strikethrough = initialStrikethrough;
+        _highlightArgb = initialHighlightArgb;
 
         WindowStartupLocation = owner != null ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen;
         WindowStyle = WindowStyle.None;
@@ -328,7 +346,13 @@ public sealed class EquationEditorDialog : Window
                 pxW,
                 pxH,
                 (float)(_fontSize * 2.0),
-                new SKColor(_colorArgb));
+                new SKColor(_colorArgb),
+                _fontFamily,
+                _bold,
+                _italic,
+                _underline,
+                _strikethrough,
+                _highlightArgb);
         }
 
         var wb = new WriteableBitmap(pxW, pxH, 96, 96, PixelFormats.Pbgra32, null);

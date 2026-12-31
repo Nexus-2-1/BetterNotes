@@ -42,6 +42,7 @@ public static class RichTextDocumentConverter
         "Times New Roman",
         "Georgia",
         "Cambria",
+        "Cambria Math",
         "Consolas",
         "Verdana",
         "Comic Sans MS"

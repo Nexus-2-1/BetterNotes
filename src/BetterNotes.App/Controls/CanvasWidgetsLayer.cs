@@ -2423,12 +2423,9 @@ public sealed class CanvasWidgetsLayer : Canvas
         {
             if (_document == null || _camera == null) return;
             long totalMs = state.CurrentElapsedMs;
-            double targetX = model.IsPinned
-                ? _camera.ScreenToWorld(model.PinnedScreenX + 24, model.PinnedScreenY + 24).WorldX
-                : model.X + (model.Width * SafeScale(model.ContentScale)) + 20.0;
-            double targetY = model.IsPinned
-                ? _camera.ScreenToWorld(model.PinnedScreenX + 24, model.PinnedScreenY + 24).WorldY
-                : model.Y;
+            double zoom = Math.Max(0.15, _camera.Zoom);
+            double swWidth = Math.Max(180.0, model.Width);
+            double swHeight = Math.Max(104.0, model.Height);
 
             var savedRounds = model.Rounds
                 .Select(r => new StopwatchRound
@@ -2440,15 +2437,78 @@ public sealed class CanvasWidgetsLayer : Canvas
                 })
                 .ToList();
 
-            double resHeight = Math.Clamp(120.0 + (savedRounds.Count * 28.0), 130.0, 380.0);
+            double swScreenX;
+            double swScreenY;
+            double swScreenScale;
+            double resContentScale;
+
+            if (model.IsPinned)
+            {
+                swScreenScale = Math.Clamp(SafeScale(model.PinnedScale), 0.2, 4.0);
+                swScreenX = ActualWidth > 40.0
+                    ? Math.Clamp(model.PinnedScreenX, 4.0, Math.Max(4.0, ActualWidth - 48.0))
+                    : Math.Max(4.0, model.PinnedScreenX);
+                swScreenY = ActualHeight > 40.0
+                    ? Math.Clamp(model.PinnedScreenY, 4.0, Math.Max(4.0, ActualHeight - 40.0))
+                    : Math.Max(4.0, model.PinnedScreenY);
+                resContentScale = Math.Clamp(swScreenScale / zoom, MinContentScale, MaxContentScale);
+            }
+            else
+            {
+                double swContentScale = Math.Clamp(SafeScale(model.ContentScale), MinContentScale, MaxContentScale);
+                swScreenScale = zoom * swContentScale;
+                (swScreenX, swScreenY) = _camera.WorldToScreen(model.X, model.Y);
+                resContentScale = swContentScale;
+            }
+
+            double resWidth = Math.Max(210.0, swWidth);
+            double naturalRoundsHeight = Math.Clamp(120.0 + (savedRounds.Count * 28.0), 130.0, 380.0);
+            double resHeight = Math.Max(Math.Max(130.0, swHeight), naturalRoundsHeight);
+
+            double swVisualScreenW = swWidth * swScreenScale;
+            double swCenterScreenX = swScreenX + (swVisualScreenW * 0.5);
+            bool onRightHalf = ActualWidth > 40.0 && swCenterScreenX >= (ActualWidth * 0.5);
+
+            double targetX;
+            double targetY;
+            if (model.IsPinned)
+            {
+                const double gapScreenPx = 16.0;
+                double resVisualScreenW = resWidth * (zoom * resContentScale);
+                double resScreenX = onRightHalf
+                    ? (swScreenX - gapScreenPx - resVisualScreenW)
+                    : (swScreenX + swVisualScreenW + gapScreenPx);
+                var (wx, wy) = _camera.ScreenToWorld(resScreenX, swScreenY);
+                if (onRightHalf && wx < 20.0)
+                {
+                    (wx, wy) = _camera.ScreenToWorld(swScreenX + swVisualScreenW + gapScreenPx, swScreenY);
+                }
+                targetX = wx;
+                targetY = wy;
+            }
+            else
+            {
+                double swWorldW = swWidth * resContentScale;
+                double resWorldW = resWidth * resContentScale;
+                double gapWorld = 16.0 * resContentScale;
+                targetX = onRightHalf
+                    ? (model.X - gapWorld - resWorldW)
+                    : (model.X + swWorldW + gapWorld);
+                if (onRightHalf && targetX < 20.0)
+                {
+                    targetX = model.X + swWorldW + gapWorld;
+                }
+                targetY = model.Y;
+            }
+
             var resultModel = new CanvasStopwatchResult
             {
                 Title = "Stopwatch Result",
                 X = Math.Max(20.0, targetX),
                 Y = Math.Max(20.0, targetY),
-                Width = 270.0,
+                Width = resWidth,
                 Height = resHeight,
-                ContentScale = Math.Clamp(SafeScale(model.ContentScale), MinContentScale, MaxContentScale),
+                ContentScale = resContentScale,
                 TotalElapsedMs = totalMs,
                 RecordedAtUtc = DateTime.UtcNow,
                 Rounds = savedRounds

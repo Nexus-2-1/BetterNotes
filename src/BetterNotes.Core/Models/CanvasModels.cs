@@ -703,9 +703,20 @@ public sealed class ImagePlacement
     public double Height { get; set; } = 240.0;
     public double OriginalWidth { get; set; } = 320.0;
     public double OriginalHeight { get; set; } = 240.0;
+    /// <summary>Normalized horizontal crop start [0..1] (0 = left edge of source image).</summary>
+    public double CropLeft { get; set; } = 0.0;
+    /// <summary>Normalized vertical crop start [0..1] (0 = top edge of source image).</summary>
+    public double CropTop { get; set; } = 0.0;
+    /// <summary>Normalized horizontal crop end [0..1] (1 = right edge of source image).</summary>
+    public double CropRight { get; set; } = 1.0;
+    /// <summary>Normalized vertical crop end [0..1] (1 = bottom edge of source image).</summary>
+    public double CropBottom { get; set; } = 1.0;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? LayerId { get; set; }
     public double RotationDegrees { get; set; }
+
+    [JsonIgnore]
+    public bool HasCrop => CropLeft > 0.0005 || CropTop > 0.0005 || CropRight < 0.9995 || CropBottom < 0.9995;
 
     [JsonIgnore]
     public WorldRect Bounds => WorldRect.FromRotatedXYWH(X, Y, Width, Height, RotationDegrees);
@@ -719,10 +730,25 @@ public sealed class EquationNote
     public double Width { get; set; } = 160.0;
     public double Height { get; set; } = 48.0;
     public string Latex { get; set; } = string.Empty;
+    public string FontFamily { get; set; } = "Cambria Math";
     public double FontSize { get; set; } = 22.0;
     public uint ColorArgb { get; set; } = 0xFF1E293B;
+    public uint HighlightArgb { get; set; }
+    public bool Bold { get; set; }
+    public bool Italic { get; set; }
+    public bool Underline { get; set; }
+    public bool Strikethrough { get; set; }
+    public TextAlignmentKind Alignment { get; set; } = TextAlignmentKind.Center;
+    /// <summary>
+    /// Optional fill colour behind the equation box (0 = transparent / no background).
+    /// </summary>
     public uint BackgroundColorArgb { get; set; }
-    public uint BorderColorArgb { get; set; } = 0x4494A3B8;
+    /// <summary>
+    /// Optional outline colour around the equation box (0 = no border).
+    /// </summary>
+    public uint BorderColorArgb { get; set; }
+    public double BorderThickness { get; set; } = 1.4;
+    public double CornerRadius { get; set; } = 4.0;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? LayerId { get; set; }
     public double RotationDegrees { get; set; }

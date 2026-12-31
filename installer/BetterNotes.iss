@@ -1,18 +1,18 @@
 ; Inno Setup 6 Script for BetterNotes (Windows x64)
 ; Supports per-user installation (no admin prompt needed), .notes file association,
 ; Start Menu & optional Desktop shortcut, and unattended in-place upgrades via:
-;   BetterNotes-vX.Y.Z-Setup.exe /SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS
+;   BetterNotes-vX.Y.Z-Setup.exe /SILENT /CLOSEAPPLICATIONS /NORESTART /LAUNCHAFTERUPDATE=1
 
 #ifndef AppVersion
-  #define AppVersion "1.3.0"
+  #define AppVersion "1.4.0"
 #endif
 
 #ifndef SourceExe
-  #define SourceExe "..\publish\BetterNotes-v1.3.0\BetterNotes.exe"
+  #define SourceExe "..\publish\BetterNotes-v1.4.0\BetterNotes.exe"
 #endif
 
 #ifndef OutputDir
-  #define OutputDir "..\publish\BetterNotes-v1.3.0"
+  #define OutputDir "..\publish\BetterNotes-v1.4.0"
 #endif
 
 [Setup]
@@ -64,4 +64,30 @@ Root: HKA; Subkey: "Software\Classes\BetterNotes.Notebook\DefaultIcon"; ValueTyp
 Root: HKA; Subkey: "Software\Classes\BetterNotes.Notebook\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\BetterNotes.exe"" ""%1"""; Tasks: associate_notes
 
 [Run]
-Filename: "{app}\BetterNotes.exe"; Description: "{cm:LaunchProgram,BetterNotes}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\BetterNotes.exe"; Description: "{cm:LaunchProgram,BetterNotes}"; Flags: nowait postinstall runasoriginaluser skipifsilent
+Filename: "{app}\BetterNotes.exe"; Flags: nowait runasoriginaluser skipifnotsilent; Check: ShouldRelaunchAfterSilentInstall
+
+[Code]
+function CmdLineHasSwitch(const SwitchName: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), SwitchName) = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function ShouldRelaunchAfterSilentInstall: Boolean;
+begin
+  { Relaunch after a silent in-app upgrade (/LAUNCHAFTERUPDATE=1 from newer builds,
+    or /RESTARTAPPLICATIONS from earlier builds such as v1.3.0). }
+  Result := CmdLineHasSwitch('/RESTARTAPPLICATIONS')
+         or CmdLineHasSwitch('/LAUNCHAFTERUPDATE')
+         or (ExpandConstant('{param:LAUNCHAFTERUPDATE|0}') = '1');
+end;

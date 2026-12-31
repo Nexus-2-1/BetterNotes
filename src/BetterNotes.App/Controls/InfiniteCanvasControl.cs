@@ -65,6 +65,7 @@ public sealed class InfiniteCanvasControl : Grid
     private readonly Button _floatingTextBgButton;
     private readonly Border _floatingTextBgDivider;
     private readonly Button _floatingTextBorderButton;
+    private readonly Button _floatingCropButton;
     private readonly Border _floatingActionDivider;
     private readonly Button _floatingCopyButton;
     private readonly Button _floatingDuplicateButton;
@@ -197,6 +198,8 @@ public sealed class InfiniteCanvasControl : Grid
     private double _rotateStartAngleRad;
     private string? _recentlyClearedTextNoteId;
     private DateTime _recentlyClearedTextNoteUtc = DateTime.MinValue;
+    private string? _recentlyClearedEquationId;
+    private DateTime _recentlyClearedEquationUtc = DateTime.MinValue;
     private string? _lastCommittedTapStrokeId;
     private DateTime _lastCommittedTapStrokeUtc = DateTime.MinValue;
     private List<StrokeGeometrySnapshot> _scaleBeforeStrokes = [];
@@ -316,6 +319,8 @@ public sealed class InfiniteCanvasControl : Grid
     public bool HasSelectedStrokes => _selectedStrokeIds.Count > 0;
     public bool HasSelectedFreehandStrokes => _document.Strokes.Any(s => _selectedStrokeIds.Contains(s.Id) && s.Tool == InkToolKind.Pen && !s.IsShape && s.Points.Count >= 1);
     public bool HasSelectedTextNotes => _selectedTextNoteIds.Count > 0;
+    public bool HasSelectedEquations => _selectedEquationIds.Count > 0;
+    public bool HasSelectedTextOrEquation => _selectedTextNoteIds.Count > 0 || _selectedEquationIds.Count > 0;
     public bool HasSelectedClosedShape => _document.Strokes.Any(s => _selectedStrokeIds.Contains(s.Id) && s.IsClosedShape);
     public bool IsRulerVisible => _rulerOverlay.Visibility == Visibility.Visible;
     public bool IsFormatPainterActive => _formatPainterState != null;
@@ -375,6 +380,7 @@ public sealed class InfiniteCanvasControl : Grid
     public event Action? InsertSpaceCancelled;
     public event Action<IReadOnlyList<InkStroke>>? SaveSelectedStrokesAsStampRequested;
     public event Action<ImagePlacement>? CopyImageOcrTextRequested;
+    public event Action<ImagePlacement>? CropImageRequested;
 
     public InfiniteCanvasControl(PdfRenderService pdfService, PdfTextService pdfTextService)
     {
@@ -489,7 +495,7 @@ public sealed class InfiniteCanvasControl : Grid
         };
         _floatingTextBgButton.Click += (_, _) =>
         {
-            if (_selectedTextNoteIds.Count > 0)
+            if (_selectedTextNoteIds.Count > 0 || _selectedEquationIds.Count > 0)
             {
                 RequestTextNoteBoxBackgroundPicker?.Invoke(_floatingTextBgButton, GetPrimarySelectedTextNoteBoxBackgroundArgb());
             }
@@ -517,9 +523,29 @@ public sealed class InfiniteCanvasControl : Grid
         };
         _floatingTextBorderButton.Click += (_, _) =>
         {
-            if (_selectedTextNoteIds.Count > 0)
+            if (_selectedTextNoteIds.Count > 0 || _selectedEquationIds.Count > 0)
             {
                 RequestTextNoteBoxBorderPicker?.Invoke(_floatingTextBorderButton, GetPrimarySelectedTextNoteBoxBorderArgb());
+            }
+        };
+
+        _floatingCropButton = new Button
+        {
+            Content = "✂ Crop",
+            Style = (Style)Application.Current.FindResource("PopupOptionButtonStyle"),
+            Foreground = new SolidColorBrush(Color.FromRgb(243, 244, 246)),
+            Padding = new Thickness(9, 4, 9, 4),
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            ToolTip = "Crop selected image",
+            Visibility = Visibility.Collapsed
+        };
+        _floatingCropButton.Click += (_, _) =>
+        {
+            if (_selectedImageIds.Count == 1)
+            {
+                var imgTarget = _document.Images.FirstOrDefault(im => _selectedImageIds.Contains(im.Id));
+                if (imgTarget != null) CropImageRequested?.Invoke(imgTarget);
             }
         };
 
@@ -593,6 +619,7 @@ public sealed class InfiniteCanvasControl : Grid
         barPanel.Children.Add(_floatingTextBgButton);
         barPanel.Children.Add(_floatingTextBgDivider);
         barPanel.Children.Add(_floatingTextBorderButton);
+        barPanel.Children.Add(_floatingCropButton);
         barPanel.Children.Add(_floatingActionDivider);
         barPanel.Children.Add(_floatingCopyButton);
         barPanel.Children.Add(_floatingDuplicateButton);
@@ -1010,6 +1037,11 @@ public sealed class InfiniteCanvasControl : Grid
             _recentlyClearedTextNoteId = _selectedTextNoteIds.First();
             _recentlyClearedTextNoteUtc = DateTime.UtcNow;
         }
+        if (_selectedEquationIds.Count == 1)
+        {
+            _recentlyClearedEquationId = _selectedEquationIds.First();
+            _recentlyClearedEquationUtc = DateTime.UtcNow;
+        }
 
         _selectedStrokeIds.Clear();
         _selectedTextNoteIds.Clear();
@@ -1095,12 +1127,27 @@ public sealed class InfiniteCanvasControl : Grid
             }
         }
 
-        if (strokeChanges.Count == 0 && noteChanges.Count == 0)
+        var eqChanges = new List<(EquationNote Equation, uint OldColor, uint NewColor)>();
+        foreach (var eq in _document.Equations)
+        {
+            if (!_selectedEquationIds.Contains(eq.Id)) continue;
+            uint targetColor = useExactAlpha ? argb : (0xFF000000u | (argb & 0x00FFFFFFu));
+            if (eq.ColorArgb != targetColor)
+            {
+                eqChanges.Add((eq, eq.ColorArgb, targetColor));
+            }
+        }
+
+        if (strokeChanges.Count == 0 && noteChanges.Count == 0 && eqChanges.Count == 0)
         {
             return;
         }
 
-        _history.Execute(new RecolorSelectionAction(strokeChanges, noteChanges));
+        _history.Execute(new RecolorSelectionAction(strokeChanges, noteChanges, eqChanges));
+        if (noteChanges.Count > 0 || eqChanges.Count > 0)
+        {
+            NotifyTextSelectionFormat();
+        }
         DocumentModified?.Invoke();
         InvalidateCanvas();
     }
@@ -1111,6 +1158,8 @@ public sealed class InfiniteCanvasControl : Grid
         if (firstStroke != null) return firstStroke.ColorArgb;
         var firstNote = _document.TextNotes.FirstOrDefault(n => _selectedTextNoteIds.Contains(n.Id));
         if (firstNote != null) return firstNote.ColorArgb;
+        var firstEq = _document.Equations.FirstOrDefault(e => _selectedEquationIds.Contains(e.Id));
+        if (firstEq != null) return firstEq.ColorArgb;
         return PenColorArgb;
     }
 
@@ -1167,7 +1216,7 @@ public sealed class InfiniteCanvasControl : Grid
 
     public void RecolorSelectedTextNoteBox(uint? newBackgroundArgb, uint? newBorderArgb)
     {
-        if (_selectedTextNoteIds.Count == 0) return;
+        if (_selectedTextNoteIds.Count == 0 && _selectedEquationIds.Count == 0) return;
         var changes = new List<(TextNote Note, uint OldBg, uint NewBg, uint OldBorder, uint NewBorder)>();
         foreach (var n in _document.TextNotes)
         {
@@ -1180,8 +1229,21 @@ public sealed class InfiniteCanvasControl : Grid
             }
         }
 
-        if (changes.Count == 0) return;
-        _history.Execute(new RecolorTextNoteBoxAction(changes));
+        var eqChanges = new List<(EquationNote Equation, uint OldBg, uint NewBg, uint OldBorder, uint NewBorder)>();
+        foreach (var eq in _document.Equations)
+        {
+            if (!_selectedEquationIds.Contains(eq.Id)) continue;
+            uint nextBg = newBackgroundArgb ?? eq.BackgroundColorArgb;
+            uint nextBorder = newBorderArgb ?? eq.BorderColorArgb;
+            if (eq.BackgroundColorArgb != nextBg || eq.BorderColorArgb != nextBorder)
+            {
+                eqChanges.Add((eq, eq.BackgroundColorArgb, nextBg, eq.BorderColorArgb, nextBorder));
+            }
+        }
+
+        if (changes.Count == 0 && eqChanges.Count == 0) return;
+        _history.Execute(new RecolorTextNoteBoxAction(changes, eqChanges));
+        NotifyTextSelectionFormat();
         DocumentModified?.Invoke();
         InvalidateCanvas();
     }
@@ -1189,32 +1251,42 @@ public sealed class InfiniteCanvasControl : Grid
     public uint GetPrimarySelectedTextNoteBoxBackgroundArgb()
     {
         var note = _document.TextNotes.FirstOrDefault(n => _selectedTextNoteIds.Contains(n.Id));
-        return note?.BackgroundColorArgb ?? 0;
+        if (note != null) return note.BackgroundColorArgb;
+        var eq = _document.Equations.FirstOrDefault(e => _selectedEquationIds.Contains(e.Id));
+        return eq?.BackgroundColorArgb ?? 0;
     }
 
     public uint GetPrimarySelectedTextNoteBoxBorderArgb()
     {
         var note = _document.TextNotes.FirstOrDefault(n => _selectedTextNoteIds.Contains(n.Id));
-        return note?.BorderColorArgb ?? 0;
+        if (note != null) return note.BorderColorArgb;
+        var eq = _document.Equations.FirstOrDefault(e => _selectedEquationIds.Contains(e.Id));
+        return eq?.BorderColorArgb ?? 0;
     }
 
     public double GetPrimarySelectedTextNoteBorderThickness()
     {
         var note = _editingTextNote ?? _document.TextNotes.FirstOrDefault(n => _selectedTextNoteIds.Contains(n.Id));
-        return note?.BorderThickness ?? 1.4;
+        if (note != null) return note.BorderThickness;
+        var eq = _document.Equations.FirstOrDefault(e => _selectedEquationIds.Contains(e.Id));
+        return eq?.BorderThickness ?? 1.4;
     }
 
     public double GetPrimarySelectedTextNoteCornerRadius()
     {
         var note = _editingTextNote ?? _document.TextNotes.FirstOrDefault(n => _selectedTextNoteIds.Contains(n.Id));
-        return note?.CornerRadius ?? 4.0;
+        if (note != null) return note.CornerRadius;
+        var eq = _document.Equations.FirstOrDefault(e => _selectedEquationIds.Contains(e.Id));
+        return eq?.CornerRadius ?? 4.0;
     }
 
     public void RestyleSelectedTextNoteBoxChrome(double? borderThickness, double? cornerRadius)
     {
-        if (_selectedTextNoteIds.Count == 0) return;
+        if (_selectedTextNoteIds.Count == 0 && _selectedEquationIds.Count == 0) return;
         var changes = new List<(TextNote Note, double OldT, double NewT, double OldR, double NewR)>();
         var colorChanges = new List<(TextNote Note, uint OldBg, uint NewBg, uint OldBorder, uint NewBorder)>();
+        var eqChanges = new List<(EquationNote Equation, double OldT, double NewT, double OldR, double NewR)>();
+        var eqColorChanges = new List<(EquationNote Equation, uint OldBg, uint NewBg, uint OldBorder, uint NewBorder)>();
 
         foreach (var n in _document.TextNotes)
         {
@@ -1231,16 +1303,32 @@ public sealed class InfiniteCanvasControl : Grid
             }
         }
 
-        if (colorChanges.Count > 0)
+        foreach (var eq in _document.Equations)
         {
-            _history.Execute(new RecolorTextNoteBoxAction(colorChanges));
+            if (!_selectedEquationIds.Contains(eq.Id)) continue;
+            double nextT = borderThickness.HasValue ? Math.Clamp(borderThickness.Value, 0.5, 12.0) : eq.BorderThickness;
+            double nextR = cornerRadius.HasValue ? Math.Clamp(cornerRadius.Value, 0.0, 40.0) : eq.CornerRadius;
+            if (Math.Abs(eq.BorderThickness - nextT) > 0.01 || Math.Abs(eq.CornerRadius - nextR) > 0.01)
+            {
+                eqChanges.Add((eq, eq.BorderThickness, nextT, eq.CornerRadius, nextR));
+            }
+            if (borderThickness.HasValue && (eq.BorderColorArgb >> 24) == 0)
+            {
+                eqColorChanges.Add((eq, eq.BackgroundColorArgb, eq.BackgroundColorArgb, eq.BorderColorArgb, 0xFF64748Bu));
+            }
         }
-        if (changes.Count > 0)
+
+        if (colorChanges.Count > 0 || eqColorChanges.Count > 0)
         {
-            _history.Execute(new RestyleTextNoteBoxChromeAction(changes));
+            _history.Execute(new RecolorTextNoteBoxAction(colorChanges, eqColorChanges));
         }
-        if (changes.Count > 0 || colorChanges.Count > 0)
+        if (changes.Count > 0 || eqChanges.Count > 0)
         {
+            _history.Execute(new RestyleTextNoteBoxChromeAction(changes, eqChanges));
+        }
+        if (changes.Count > 0 || colorChanges.Count > 0 || eqChanges.Count > 0 || eqColorChanges.Count > 0)
+        {
+            NotifyTextSelectionFormat();
             DocumentModified?.Invoke();
             InvalidateCanvas();
         }
@@ -1863,9 +1951,26 @@ public sealed class InfiniteCanvasControl : Grid
                 CommitActiveTextEdit();
                 ClearSelection();
                 var (wx, wy) = _camera.ScreenToWorld(localPos.X, localPos.Y);
-                var hitNote = FindTextNoteAt(wx, wy);
-                if (hitNote != null) BeginEditTextNote(hitNote, invokedByTouchOrPen: true);
-                else CreateAndEditTextNoteAt(wx, wy, invokedByTouchOrPen: true);
+                var hitEq = FindEquationAt(wx, wy);
+                if (hitEq != null)
+                {
+                    if (isDoubleTap)
+                    {
+                        EditEquationRequested?.Invoke(hitEq);
+                    }
+                    else
+                    {
+                        _selectedEquationIds.Add(hitEq.Id);
+                        UpdateFloatingDeleteButton();
+                        SelectionChanged?.Invoke();
+                    }
+                }
+                else
+                {
+                    var hitNote = FindTextNoteAt(wx, wy);
+                    if (hitNote != null) BeginEditTextNote(hitNote, invokedByTouchOrPen: true);
+                    else CreateAndEditTextNoteAt(wx, wy, invokedByTouchOrPen: true);
+                }
                 _stylusMode = PointerActiveMode.None;
                 _activeNativePenPointerId = null;
                 InputDeviceChanged?.Invoke("Pen • Text");
@@ -2482,9 +2587,26 @@ public sealed class InfiniteCanvasControl : Grid
             CommitActiveTextEdit();
             ClearSelection();
             var (wx, wy) = _camera.ScreenToWorld(localPos.X, localPos.Y);
-            var hitNote = FindTextNoteAt(wx, wy);
-            if (hitNote != null) BeginEditTextNote(hitNote, invokedByTouchOrPen: true);
-            else CreateAndEditTextNoteAt(wx, wy, invokedByTouchOrPen: true);
+            var hitEq = FindEquationAt(wx, wy);
+            if (hitEq != null)
+            {
+                if (isDoubleTap)
+                {
+                    EditEquationRequested?.Invoke(hitEq);
+                }
+                else
+                {
+                    _selectedEquationIds.Add(hitEq.Id);
+                    UpdateFloatingDeleteButton();
+                    SelectionChanged?.Invoke();
+                }
+            }
+            else
+            {
+                var hitNote = FindTextNoteAt(wx, wy);
+                if (hitNote != null) BeginEditTextNote(hitNote, invokedByTouchOrPen: true);
+                else CreateAndEditTextNoteAt(wx, wy, invokedByTouchOrPen: true);
+            }
             _touchMode = PointerActiveMode.None;
             InputDeviceChanged?.Invoke("Touch • Text");
             InvalidateCanvas();
@@ -2997,14 +3119,31 @@ public sealed class InfiniteCanvasControl : Grid
             CommitActiveTextEdit();
             ClearSelection();
             var (wx, wy) = _camera.ScreenToWorld(pos.X, pos.Y);
-            var hitNote = FindTextNoteAt(wx, wy);
-            if (hitNote != null)
+            var hitEq = FindEquationAt(wx, wy);
+            if (hitEq != null)
             {
-                BeginEditTextNote(hitNote, invokedByTouchOrPen: true);
+                if (e.TapCount >= 2)
+                {
+                    EditEquationRequested?.Invoke(hitEq);
+                }
+                else
+                {
+                    _selectedEquationIds.Add(hitEq.Id);
+                    UpdateFloatingDeleteButton();
+                    SelectionChanged?.Invoke();
+                }
             }
             else
             {
-                CreateAndEditTextNoteAt(wx, wy, invokedByTouchOrPen: true);
+                var hitNote = FindTextNoteAt(wx, wy);
+                if (hitNote != null)
+                {
+                    BeginEditTextNote(hitNote, invokedByTouchOrPen: true);
+                }
+                else
+                {
+                    CreateAndEditTextNoteAt(wx, wy, invokedByTouchOrPen: true);
+                }
             }
             _wpfStylusActive = false;
             InvalidateCanvas();
@@ -3580,9 +3719,26 @@ public sealed class InfiniteCanvasControl : Grid
             CommitActiveTextEdit();
             ClearSelection();
             var (wx, wy) = _camera.ScreenToWorld(pos.X, pos.Y);
-            var hitNote = FindTextNoteAt(wx, wy);
-            if (hitNote != null) BeginEditTextNote(hitNote, invokedByTouchOrPen: false);
-            else CreateAndEditTextNoteAt(wx, wy, invokedByTouchOrPen: false);
+            var hitEq = FindEquationAt(wx, wy);
+            if (hitEq != null)
+            {
+                if (e.ClickCount >= 2)
+                {
+                    EditEquationRequested?.Invoke(hitEq);
+                }
+                else
+                {
+                    _selectedEquationIds.Add(hitEq.Id);
+                    UpdateFloatingDeleteButton();
+                    SelectionChanged?.Invoke();
+                }
+            }
+            else
+            {
+                var hitNote = FindTextNoteAt(wx, wy);
+                if (hitNote != null) BeginEditTextNote(hitNote, invokedByTouchOrPen: false);
+                else CreateAndEditTextNoteAt(wx, wy, invokedByTouchOrPen: false);
+            }
             _mouseMode = PointerActiveMode.None;
             InputDeviceChanged?.Invoke("Mouse • Text");
             InvalidateCanvas();
@@ -4198,13 +4354,19 @@ public sealed class InfiniteCanvasControl : Grid
             return true;
         }
 
-        // 0. If Format Painter is armed, clicking a TextNote applies the captured text style immediately!
+        // 0. If Format Painter is armed, clicking a TextNote or EquationNote applies the captured text style immediately!
         if (_formatPainterState != null)
         {
             var fpNote = FindTextNoteAt(wx, wy);
             if (fpNote != null)
             {
                 ApplyFormatPainterToTextNote(fpNote);
+                return true;
+            }
+            var fpEq = FindEquationAt(wx, wy);
+            if (fpEq != null)
+            {
+                ApplyFormatPainterToEquation(fpEq);
                 return true;
             }
         }
@@ -4607,7 +4769,8 @@ public sealed class InfiniteCanvasControl : Grid
             snap.Equation.Y = Math.Max(0.0, ncy - (nh * 0.5));
             if (isCorner)
             {
-                snap.Equation.FontSize = Math.Clamp(snap.FontSize * widthScale, 10.0, 96.0);
+                snap.Equation.FontSize = Math.Clamp(snap.FontSize * widthScale, 8.0, 144.0);
+                NotifyTextSelectionFormat();
             }
         }
 
@@ -5275,11 +5438,15 @@ public sealed class InfiniteCanvasControl : Grid
             return;
         }
 
-        bool isTextBoxOnly = _selectedTextNoteIds.Count > 0 &&
+        bool isTextBoxOnly = (_selectedTextNoteIds.Count > 0 || _selectedEquationIds.Count > 0) &&
                              _selectedStrokeIds.Count == 0 &&
                              _selectedImageIds.Count == 0 &&
-                             _selectedEquationIds.Count == 0 &&
                              _selectedLinkIds.Count == 0;
+        bool isSingleImageOnly = _selectedImageIds.Count == 1 &&
+                                 _selectedStrokeIds.Count == 0 &&
+                                 _selectedTextNoteIds.Count == 0 &&
+                                 _selectedEquationIds.Count == 0 &&
+                                 _selectedLinkIds.Count == 0;
         bool showStrokeColor = _selectedStrokeIds.Count > 0;
         bool showFill = HasSelectedClosedShape;
         bool showBeautify = BetterNotes.App.Services.GitHubUpdateService.EnableBeautifyHandwritingFeature && HasSelectedFreehandStrokes;
@@ -5291,8 +5458,9 @@ public sealed class InfiniteCanvasControl : Grid
         _floatingTextBgButton.Visibility = isTextBoxOnly ? Visibility.Visible : Visibility.Collapsed;
         _floatingTextBgDivider.Visibility = isTextBoxOnly ? Visibility.Visible : Visibility.Collapsed;
         _floatingTextBorderButton.Visibility = isTextBoxOnly ? Visibility.Visible : Visibility.Collapsed;
+        _floatingCropButton.Visibility = isSingleImageOnly ? Visibility.Visible : Visibility.Collapsed;
 
-        _floatingActionDivider.Visibility = (showStrokeColor || isTextBoxOnly) ? Visibility.Visible : Visibility.Collapsed;
+        _floatingActionDivider.Visibility = (showStrokeColor || isTextBoxOnly || isSingleImageOnly) ? Visibility.Visible : Visibility.Collapsed;
         _floatingCopyButton.Visibility = Visibility.Visible;
         _floatingDuplicateButton.Visibility = Visibility.Visible;
         _floatingBeautifyButton.Visibility = showBeautify ? Visibility.Visible : Visibility.Collapsed;
@@ -5595,10 +5763,16 @@ public sealed class InfiniteCanvasControl : Grid
         bool hasNonEmptyFill = _document.Strokes.Any(s =>
             _selectedStrokeIds.Contains(s.Id) && s.IsClosedShape && (s.FillColorArgb >> 24) > 0);
         bool hasTextNotes = _selectedTextNoteIds.Count > 0;
-        bool hasTextBg = hasTextNotes && _document.TextNotes.Any(n =>
-            _selectedTextNoteIds.Contains(n.Id) && (n.BackgroundColorArgb >> 24) > 0);
-        bool hasTextBorder = hasTextNotes && _document.TextNotes.Any(n =>
-            _selectedTextNoteIds.Contains(n.Id) && (n.BorderColorArgb >> 24) > 0);
+        bool hasEquations = _selectedEquationIds.Count > 0;
+        bool hasBoxItems = hasTextNotes || hasEquations;
+        bool hasTextBg = (hasTextNotes && _document.TextNotes.Any(n =>
+            _selectedTextNoteIds.Contains(n.Id) && (n.BackgroundColorArgb >> 24) > 0)) ||
+            (hasEquations && _document.Equations.Any(e =>
+            _selectedEquationIds.Contains(e.Id) && (e.BackgroundColorArgb >> 24) > 0));
+        bool hasTextBorder = (hasTextNotes && _document.TextNotes.Any(n =>
+            _selectedTextNoteIds.Contains(n.Id) && (n.BorderColorArgb >> 24) > 0)) ||
+            (hasEquations && _document.Equations.Any(e =>
+            _selectedEquationIds.Contains(e.Id) && (e.BorderColorArgb >> 24) > 0));
 
         var ctx = new ContextMenu();
         if (Application.Current.TryFindResource("DarkContextMenuStyle") is Style darkMenuStyle)
@@ -5627,7 +5801,7 @@ public sealed class InfiniteCanvasControl : Grid
             }
         }
 
-        if (hasTextNotes)
+        if (hasBoxItems)
         {
             var miBoxBg = new MenuItem { Header = "Box Background Colour...", Style = itemStyle };
             miBoxBg.Click += (_, _) =>
@@ -5654,7 +5828,7 @@ public sealed class InfiniteCanvasControl : Grid
             }
         }
 
-        if (HasSelectedStrokes || hasTextNotes)
+        if (HasSelectedStrokes || hasBoxItems)
         {
             var miOutline = new MenuItem
             {
@@ -5747,13 +5921,17 @@ public sealed class InfiniteCanvasControl : Grid
             ctx.Items.Add(miSaveStamp);
         }
 
-        // OCR Copy Text from selected image
+        // Crop & OCR actions for a selected image
         if (_selectedImageIds.Count == 1)
         {
             var imgTarget = _document.Images.FirstOrDefault(im => _selectedImageIds.Contains(im.Id));
             if (imgTarget != null)
             {
                 ctx.Items.Add(new Separator());
+                var miCrop = new MenuItem { Header = "✂ Crop Image...", Style = itemStyle };
+                miCrop.Click += (_, _) => CropImageRequested?.Invoke(imgTarget);
+                ctx.Items.Add(miCrop);
+
                 var miOcr = new MenuItem { Header = "🔍 Copy Text from Image (OCR)", Style = itemStyle };
                 miOcr.Click += (_, _) => CopyImageOcrTextRequested?.Invoke(imgTarget);
                 ctx.Items.Add(miOcr);
@@ -7355,6 +7533,35 @@ public sealed class InfiniteCanvasControl : Grid
     private bool TryDoubleTapSelectedTextNote(Point localPos, bool invokedByTouchOrPen)
     {
         var (wx, wy) = _camera.ScreenToWorld(localPos.X, localPos.Y);
+
+        var hitEq = FindEquationAt(wx, wy);
+        if (hitEq != null)
+        {
+            bool eqWasSelected = _selectedEquationIds.Contains(hitEq.Id) ||
+                                 (_recentlyClearedEquationId == hitEq.Id &&
+                                  (DateTime.UtcNow - _recentlyClearedEquationUtc).TotalMilliseconds < 650);
+            bool allowUnselectedEqEdit = CurrentTool is CanvasTool.Select or CanvasTool.Text or CanvasTool.Pan;
+            if (eqWasSelected || allowUnselectedEqEdit)
+            {
+                if (_lastCommittedTapStrokeId != null &&
+                    (DateTime.UtcNow - _lastCommittedTapStrokeUtc).TotalMilliseconds < 650 &&
+                    _document.Strokes.Count > 0 &&
+                    _document.Strokes[^1].Id == _lastCommittedTapStrokeId)
+                {
+                    _history.Undo();
+                }
+                _lastCommittedTapStrokeId = null;
+                _recentlyClearedEquationId = null;
+
+                StopCameraMotion();
+                CommitActiveTextEdit();
+                ClearSelection();
+                InvalidateCanvas();
+                EditEquationRequested?.Invoke(hitEq);
+                return true;
+            }
+        }
+
         var hitNote = FindTextNoteAt(wx, wy);
         if (hitNote == null) return false;
 
@@ -7696,6 +7903,35 @@ public sealed class InfiniteCanvasControl : Grid
             }
         }
 
+        if (_selectedEquationIds.Count > 0)
+        {
+            var primaryEq = _document.Equations.FirstOrDefault(e => _selectedEquationIds.Contains(e.Id));
+            if (primaryEq != null)
+            {
+                bool hasHl = (primaryEq.HighlightArgb >> 24) > 0;
+                return new RichTextFormatState
+                {
+                    FontFamily = !string.IsNullOrWhiteSpace(primaryEq.FontFamily) ? primaryEq.FontFamily : "Cambria Math",
+                    FontSize = primaryEq.FontSize > 0 ? primaryEq.FontSize : 22.0,
+                    Bold = primaryEq.Bold,
+                    Italic = primaryEq.Italic,
+                    Underline = primaryEq.Underline,
+                    Strikethrough = primaryEq.Strikethrough,
+                    Script = TextScriptKind.Normal,
+                    ColorArgb = primaryEq.ColorArgb != 0 ? primaryEq.ColorArgb : _defaultTextColorArgb,
+                    HighlightArgb = hasHl ? primaryEq.HighlightArgb : _lastTextHighlightArgb,
+                    HasActiveHighlight = hasHl,
+                    ListMarker = ListMarkerKind.None,
+                    Alignment = primaryEq.Alignment,
+                    LineSpacing = 1.25,
+                    BoxBackgroundArgb = primaryEq.BackgroundColorArgb,
+                    BoxBorderArgb = primaryEq.BorderColorArgb,
+                    BoxBorderThickness = primaryEq.BorderThickness > 0 ? primaryEq.BorderThickness : 1.4,
+                    BoxCornerRadius = primaryEq.CornerRadius
+                };
+            }
+        }
+
         return new RichTextFormatState
         {
             FontFamily = _defaultTextFontFamily,
@@ -7727,7 +7963,7 @@ public sealed class InfiniteCanvasControl : Grid
             return;
         }
 
-        if (_selectedTextNoteIds.Count > 0)
+        if (_selectedTextNoteIds.Count > 0 || _selectedEquationIds.Count > 0)
         {
             RecolorSelectedTextNoteBox(argb, null);
             NotifyTextSelectionFormat();
@@ -7752,7 +7988,7 @@ public sealed class InfiniteCanvasControl : Grid
             return;
         }
 
-        if (_selectedTextNoteIds.Count > 0)
+        if (_selectedTextNoteIds.Count > 0 || _selectedEquationIds.Count > 0)
         {
             RecolorSelectedTextNoteBox(null, argb);
             NotifyTextSelectionFormat();
@@ -7782,7 +8018,7 @@ public sealed class InfiniteCanvasControl : Grid
             return;
         }
 
-        if (_selectedTextNoteIds.Count > 0)
+        if (_selectedTextNoteIds.Count > 0 || _selectedEquationIds.Count > 0)
         {
             RestyleSelectedTextNoteBoxChrome(clamped, null);
             NotifyTextSelectionFormat();
@@ -7807,7 +8043,7 @@ public sealed class InfiniteCanvasControl : Grid
             return;
         }
 
-        if (_selectedTextNoteIds.Count > 0)
+        if (_selectedTextNoteIds.Count > 0 || _selectedEquationIds.Count > 0)
         {
             RestyleSelectedTextNoteBoxChrome(null, clamped);
             NotifyTextSelectionFormat();
@@ -7853,16 +8089,50 @@ public sealed class InfiniteCanvasControl : Grid
         return any;
     }
 
+    private bool MutateSelectedEquations(Action<EquationNote> mutator, bool remeasure)
+    {
+        if (_selectedEquationIds.Count == 0) return false;
+        var before = new List<EquationFormatSnapshot>();
+        var after = new List<EquationFormatSnapshot>();
+        foreach (var eq in _document.Equations)
+        {
+            if (!_selectedEquationIds.Contains(eq.Id)) continue;
+            var prevSnap = EquationFormatSnapshot.Capture(eq);
+            mutator(eq);
+            if (remeasure)
+            {
+                var (w, h) = MathFormulaRenderer.MeasureEquation(eq);
+                eq.Width = w;
+                eq.Height = h;
+            }
+            var nextSnap = EquationFormatSnapshot.Capture(eq);
+            if (prevSnap != nextSnap)
+            {
+                before.Add(prevSnap);
+                after.Add(nextSnap);
+            }
+        }
+        if (after.Count == 0) return false;
+        _history.RecordAlreadyExecuted(new RestyleEquationFormatAction(before, after));
+        UpdateFloatingDeleteButton();
+        DocumentModified?.Invoke();
+        NotifyTextSelectionFormat();
+        InvalidateCanvas();
+        return true;
+    }
+
     public void ApplyTextFontFamily(string fontFamily)
     {
         _defaultTextFontFamily = fontFamily;
         if (_activeRichTextBox == null)
         {
-            if (!MutateSelectedTextNotes(n =>
+            bool mutatedNotes = MutateSelectedTextNotes(n =>
             {
                 n.FontFamily = fontFamily;
                 foreach (var p in n.Paragraphs) foreach (var r in p.Runs) r.FontFamily = fontFamily;
-            }))
+            });
+            bool mutatedEqs = MutateSelectedEquations(eq => eq.FontFamily = fontFamily, remeasure: true);
+            if (!mutatedNotes && !mutatedEqs)
             {
                 NotifyTextSelectionFormat();
             }
@@ -7877,11 +8147,14 @@ public sealed class InfiniteCanvasControl : Grid
         _defaultTextFontSize = Math.Clamp(fontSize, 6.0, 144.0);
         if (_activeRichTextBox == null)
         {
-            if (!MutateSelectedTextNotes(n =>
+            bool mutatedNotes = MutateSelectedTextNotes(n =>
             {
                 n.FontSize = _defaultTextFontSize;
                 foreach (var p in n.Paragraphs) foreach (var r in p.Runs) r.FontSize = _defaultTextFontSize;
-            }))
+            });
+            double eqFontSize = Math.Clamp(fontSize, 8.0, 144.0);
+            bool mutatedEqs = MutateSelectedEquations(eq => eq.FontSize = eqFontSize, remeasure: true);
+            if (!mutatedNotes && !mutatedEqs)
             {
                 NotifyTextSelectionFormat();
             }
@@ -7900,6 +8173,7 @@ public sealed class InfiniteCanvasControl : Grid
             {
                 foreach (var p in n.Paragraphs) foreach (var r in p.Runs) r.Bold = target;
             });
+            MutateSelectedEquations(eq => eq.Bold = target, remeasure: true);
             return;
         }
         RichTextDocumentConverter.ToggleBold(_activeRichTextBox);
@@ -7915,6 +8189,7 @@ public sealed class InfiniteCanvasControl : Grid
             {
                 foreach (var p in n.Paragraphs) foreach (var r in p.Runs) r.Italic = target;
             });
+            MutateSelectedEquations(eq => eq.Italic = target, remeasure: true);
             return;
         }
         RichTextDocumentConverter.ToggleItalic(_activeRichTextBox);
@@ -7930,6 +8205,7 @@ public sealed class InfiniteCanvasControl : Grid
             {
                 foreach (var p in n.Paragraphs) foreach (var r in p.Runs) r.Underline = target;
             });
+            MutateSelectedEquations(eq => eq.Underline = target, remeasure: false);
             return;
         }
         RichTextDocumentConverter.ToggleDecoration(_activeRichTextBox, TextDecorationLocation.Underline);
@@ -7945,6 +8221,7 @@ public sealed class InfiniteCanvasControl : Grid
             {
                 foreach (var p in n.Paragraphs) foreach (var r in p.Runs) r.Strikethrough = target;
             });
+            MutateSelectedEquations(eq => eq.Strikethrough = target, remeasure: false);
             return;
         }
         RichTextDocumentConverter.ToggleDecoration(_activeRichTextBox, TextDecorationLocation.Strikethrough);
@@ -7956,11 +8233,13 @@ public sealed class InfiniteCanvasControl : Grid
         _defaultTextColorArgb = argb;
         if (_activeRichTextBox == null)
         {
-            if (!MutateSelectedTextNotes(n =>
+            bool mutatedNotes = MutateSelectedTextNotes(n =>
             {
                 n.ColorArgb = argb;
                 foreach (var p in n.Paragraphs) foreach (var r in p.Runs) r.ColorArgb = argb;
-            }))
+            });
+            bool mutatedEqs = MutateSelectedEquations(eq => eq.ColorArgb = argb, remeasure: false);
+            if (!mutatedNotes && !mutatedEqs)
             {
                 NotifyTextSelectionFormat();
             }
@@ -7975,10 +8254,12 @@ public sealed class InfiniteCanvasControl : Grid
         if ((argb >> 24) > 0) _lastTextHighlightArgb = argb;
         if (_activeRichTextBox == null)
         {
-            if (!MutateSelectedTextNotes(n =>
+            bool mutatedNotes = MutateSelectedTextNotes(n =>
             {
                 foreach (var p in n.Paragraphs) foreach (var r in p.Runs) r.HighlightArgb = argb;
-            }))
+            });
+            bool mutatedEqs = MutateSelectedEquations(eq => eq.HighlightArgb = argb, remeasure: false);
+            if (!mutatedNotes && !mutatedEqs)
             {
                 NotifyTextSelectionFormat();
             }
@@ -8032,6 +8313,18 @@ public sealed class InfiniteCanvasControl : Grid
                     }
                 }
             });
+            MutateSelectedEquations(eq =>
+            {
+                eq.FontFamily = "Cambria Math";
+                eq.FontSize = 22.0;
+                eq.ColorArgb = _defaultTextColorArgb;
+                eq.HighlightArgb = 0;
+                eq.Bold = false;
+                eq.Italic = false;
+                eq.Underline = false;
+                eq.Strikethrough = false;
+                eq.Alignment = TextAlignmentKind.Center;
+            }, remeasure: true);
             return;
         }
         RichTextDocumentConverter.ClearFormatting(_activeRichTextBox, _defaultTextFontFamily, _defaultTextFontSize, _defaultTextColorArgb);
@@ -8090,6 +8383,7 @@ public sealed class InfiniteCanvasControl : Grid
             {
                 foreach (var p in n.Paragraphs) p.Alignment = alignment;
             });
+            MutateSelectedEquations(eq => eq.Alignment = alignment, remeasure: false);
             return;
         }
         RichTextDocumentConverter.ApplyAlignment(_activeRichTextBox, alignment);
@@ -8878,6 +9172,50 @@ public sealed class InfiniteCanvasControl : Grid
         InvalidateCanvas();
     }
 
+    public void ApplyImageCrop(ImagePlacement img, double newLeft, double newTop, double newRight, double newBottom)
+    {
+        double nl = Math.Clamp(newLeft, 0.0, 0.96);
+        double nt = Math.Clamp(newTop, 0.0, 0.96);
+        double nr = Math.Clamp(newRight, nl + 0.04, 1.0);
+        double nb = Math.Clamp(newBottom, nt + 0.04, 1.0);
+
+        double oldL = Math.Clamp(img.CropLeft, 0.0, 0.96);
+        double oldT = Math.Clamp(img.CropTop, 0.0, 0.96);
+        double oldR = Math.Clamp(img.CropRight, oldL + 0.04, 1.0);
+        double oldB = Math.Clamp(img.CropBottom, oldT + 0.04, 1.0);
+
+        if (Math.Abs(nl - oldL) < 0.0005 && Math.Abs(nt - oldT) < 0.0005 &&
+            Math.Abs(nr - oldR) < 0.0005 && Math.Abs(nb - oldB) < 0.0005)
+        {
+            return;
+        }
+
+        // Keep the cropped visual region locked in place at its current world scale
+        double oldSpanW = Math.Max(0.04, oldR - oldL);
+        double oldSpanH = Math.Max(0.04, oldB - oldT);
+        double fullW = img.Width / oldSpanW;
+        double fullH = img.Height / oldSpanH;
+        double fullX = img.X - (oldL * fullW);
+        double fullY = img.Y - (oldT * fullH);
+
+        double newX = Math.Max(0.0, fullX + (nl * fullW));
+        double newY = Math.Max(0.0, fullY + (nt * fullH));
+        double newW = Math.Max(16.0, (nr - nl) * fullW);
+        double newH = Math.Max(16.0, (nb - nt) * fullH);
+
+        _history.Execute(new CropImageAction(
+            img,
+            img.X, img.Y, img.Width, img.Height, oldL, oldT, oldR, oldB,
+            newX, newY, newW, newH, nl, nt, nr, nb));
+
+        ClearSelection();
+        _selectedImageIds.Add(img.Id);
+        UpdateFloatingDeleteButton();
+        SelectionChanged?.Invoke();
+        DocumentModified?.Invoke();
+        InvalidateCanvas();
+    }
+
     public void InsertEquation(string latex, double fontSize, uint colorArgb)
     {
         CommitActiveTextEdit();
@@ -8906,12 +9244,16 @@ public sealed class InfiniteCanvasControl : Grid
 
     public void UpdateEquation(EquationNote eq, string latex, double fontSize, uint colorArgb)
     {
-        var (w, h) = MathFormulaRenderer.MeasureEquation(latex, fontSize);
+        var (w, h) = MathFormulaRenderer.MeasureEquation(latex, fontSize, eq.FontFamily, eq.Bold, eq.Italic);
         _history.Execute(new EditEquationAction(
             eq,
             eq.Latex, eq.FontSize, eq.Width, eq.Height, eq.ColorArgb,
             latex, fontSize, w, h, colorArgb));
+        ClearSelection();
+        _selectedEquationIds.Add(eq.Id);
         UpdateFloatingDeleteButton();
+        SelectionChanged?.Invoke();
+        NotifyTextSelectionFormat();
         DocumentModified?.Invoke();
         InvalidateCanvas();
     }
@@ -9266,6 +9608,30 @@ public sealed class InfiniteCanvasControl : Grid
                 };
             }
         }
+        else if (_selectedEquationIds.Count > 0)
+        {
+            var eq = _document.Equations.FirstOrDefault(e => _selectedEquationIds.Contains(e.Id));
+            if (eq != null)
+            {
+                captured = new RichTextFormatState
+                {
+                    FontFamily = string.IsNullOrWhiteSpace(eq.FontFamily) ? "Cambria Math" : eq.FontFamily,
+                    FontSize = eq.FontSize,
+                    ColorArgb = eq.ColorArgb,
+                    HighlightArgb = eq.HighlightArgb,
+                    HasActiveHighlight = (eq.HighlightArgb >> 24) > 0,
+                    Bold = eq.Bold,
+                    Italic = eq.Italic,
+                    Underline = eq.Underline,
+                    Strikethrough = eq.Strikethrough,
+                    Alignment = eq.Alignment,
+                    BoxBackgroundArgb = eq.BackgroundColorArgb,
+                    BoxBorderArgb = eq.BorderColorArgb,
+                    BoxBorderThickness = eq.BorderThickness,
+                    BoxCornerRadius = eq.CornerRadius
+                };
+            }
+        }
         else
         {
             captured = GetActiveTextFormatState();
@@ -9330,6 +9696,34 @@ public sealed class InfiniteCanvasControl : Grid
         var (w, h) = RichTextRenderer.MeasureNoteSize(note);
         note.Width = w;
         note.Height = h;
+        DocumentModified?.Invoke();
+        InvalidateCanvas();
+        if (!_formatPainterLocked) CancelFormatPainter();
+    }
+
+    private void ApplyFormatPainterToEquation(EquationNote eq)
+    {
+        if (_formatPainterState == null) return;
+        var s = _formatPainterState;
+        var before = EquationFormatSnapshot.Capture(eq);
+        eq.FontFamily = string.IsNullOrWhiteSpace(s.FontFamily) ? "Cambria Math" : s.FontFamily;
+        eq.FontSize = Math.Clamp(s.FontSize, 8.0, 144.0);
+        eq.ColorArgb = s.ColorArgb;
+        eq.HighlightArgb = s.HasActiveHighlight ? s.HighlightArgb : 0;
+        eq.Bold = s.Bold;
+        eq.Italic = s.Italic;
+        eq.Underline = s.Underline;
+        eq.Strikethrough = s.Strikethrough;
+        var (w, h) = MathFormulaRenderer.MeasureEquation(eq);
+        eq.Width = w;
+        eq.Height = h;
+        var after = EquationFormatSnapshot.Capture(eq);
+        if (before != after)
+        {
+            _history.RecordAlreadyExecuted(new RestyleEquationFormatAction([before], [after]));
+        }
+        UpdateFloatingDeleteButton();
+        NotifyTextSelectionFormat();
         DocumentModified?.Invoke();
         InvalidateCanvas();
         if (!_formatPainterLocked) CancelFormatPainter();

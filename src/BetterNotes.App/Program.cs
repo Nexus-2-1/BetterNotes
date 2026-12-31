@@ -71,6 +71,8 @@ public static class Program
         _hangWatchdogStop = true;
     }
 
+    public const string SingleInstanceMutexName = @"Local\BetterNotes.SingleInstance.v1";
+
     [STAThread]
     public static int Main(string[] args)
     {
@@ -89,6 +91,49 @@ public static class Program
                 }
             }
             return BetterNotes.App.Search.InkRecognizerWorkerProcess.RunWorkerLoop(parentPid);
+        }
+
+        // Headless MCP (Model Context Protocol) stdio JSON-RPC 2.0 server mode:
+        // Runs BEFORE WPF/SingleInstance so AI clients can launch `BetterNotes.exe --mcp` alongside the GUI!
+        if (args.Length >= 1 && string.Equals(args[0], "--mcp", StringComparison.OrdinalIgnoreCase))
+        {
+            return RunMcpServerMode();
+        }
+
+        // Collect any .notes file arguments passed on launch
+        var fileArgs = args
+            .Select(a => a.Trim().Trim('"'))
+            .Where(a => !string.IsNullOrWhiteSpace(a) && File.Exists(a))
+            .ToList();
+
+        // Enforce single GUI instance so two BetterNotes processes can never race on SQLite / .notes saves.
+        // If another instance is already running, bring it to the foreground (and forward any opened files) and exit cleanly.
+        bool ownsMutex = false;
+        using var singleInstanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out ownsMutex);
+        if (!ownsMutex)
+        {
+            if (App.TryActivateOrForwardToRunningInstance(fileArgs))
+            {
+                return 0;
+            }
+
+            // If the previous instance is currently shutting down (e.g. during an update restart),
+            // wait briefly for it to release the mutex instead of exiting unexpectedly.
+            try
+            {
+                ownsMutex = singleInstanceMutex.WaitOne(TimeSpan.FromSeconds(4));
+            }
+            catch (AbandonedMutexException)
+            {
+                ownsMutex = true;
+            }
+
+            if (!ownsMutex)
+            {
+                // Still running (e.g. busy starting up): retry forwarding once more and exit cleanly
+                App.TryActivateOrForwardToRunningInstance(fileArgs);
+                return 0;
+            }
         }
 
         InstallNativeCrashFilter();
@@ -120,18 +165,6 @@ public static class Program
 
         // Enable Windows 10/11 native WM_POINTER stack before WPF initializes
         AppContext.SetSwitch("Switch.System.Windows.Input.Stylus.EnablePointerSupport", true);
-
-        // If user double-clicked a .notes file while BetterNotes is already open,
-        // forward it silently to the running instance without flashing a splash screen.
-        var fileArgs = args
-            .Select(a => a.Trim().Trim('"'))
-            .Where(a => !string.IsNullOrWhiteSpace(a) && File.Exists(a))
-            .ToList();
-
-        if (fileArgs.Count > 0 && App.TryForwardFilesToRunningInstance(fileArgs))
-        {
-            return 0;
-        }
 
         // Let App.OnStartup show StartupSplashWindow directly so there is never a duplicate static splash flash!
         App.AttachStartupSplash(null);
@@ -168,6 +201,51 @@ public static class Program
             LogCrash("Main", ex);
             ShowCrashDialog(ex);
             return 1;
+        }
+        finally
+        {
+            if (ownsMutex)
+            {
+                try { singleInstanceMutex.ReleaseMutex(); } catch { }
+            }
+        }
+    }
+
+    private static int RunMcpServerMode()
+    {
+        var utf8NoBom = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        Console.InputEncoding = utf8NoBom;
+        Console.OutputEncoding = utf8NoBom;
+
+        string dbFolder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "BetterNotes");
+        string defaultNotebooksDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+            "BetterNotes");
+
+        var repo = new BetterNotes.Core.Storage.NotebookRepository(
+            Path.Combine(dbFolder, "betternotes.db"),
+            defaultNotebooksDir,
+            enableMultiUserSync: true);
+
+        using var appHost = new BetterNotes.App.Services.BetterNotesMcpAppHost(
+            repo,
+            Path.Combine(dbFolder, "search_index.db"));
+
+        try
+        {
+            string ver = BetterNotes.App.Services.GitHubUpdateService.GetCurrentVersion().ToString(3);
+            var server = new BetterNotes.Core.Mcp.BetterNotesMcpServer(
+                repo,
+                onMutation: pageId => App.NotifyRunningInstanceExternalChange(pageId),
+                serverVersion: ver,
+                appHost: appHost);
+            return server.RunStdioLoop(Console.In, Console.Out);
+        }
+        finally
+        {
+            try { repo.ShutdownSync(); } catch { }
         }
     }
 

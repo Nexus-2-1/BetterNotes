@@ -197,4 +197,65 @@ public class UndoRedoTests
         Assert.Equal(1.4, note.BorderThickness);
         Assert.Equal(4.0, note.CornerRadius);
     }
+
+    [Fact]
+    public void EquationNote_DefaultsBorderless_And_SupportsBoxChromeAndTextFormattingUndoRedo()
+    {
+        var eq = new EquationNote { Latex = @"E = mc^2" };
+        Assert.Equal(0u, eq.BorderColorArgb);
+        Assert.Equal(0u, eq.BackgroundColorArgb);
+        Assert.Equal(1.4, eq.BorderThickness);
+        Assert.Equal(4.0, eq.CornerRadius);
+        Assert.Equal("Cambria Math", eq.FontFamily);
+
+        var history = new UndoRedoManager();
+
+        history.Execute(new RecolorTextNoteBoxAction([], [(eq, 0u, 0xFFFEF9C3u, 0u, 0xFF2563EBu)]));
+        Assert.Equal(0xFFFEF9C3u, eq.BackgroundColorArgb);
+        Assert.Equal(0xFF2563EBu, eq.BorderColorArgb);
+        history.Undo();
+        Assert.Equal(0u, eq.BackgroundColorArgb);
+        Assert.Equal(0u, eq.BorderColorArgb);
+
+        history.Execute(new RestyleTextNoteBoxChromeAction([], [(eq, 1.4, 3.5, 4.0, 12.0)]));
+        Assert.Equal(3.5, eq.BorderThickness);
+        Assert.Equal(12.0, eq.CornerRadius);
+        history.Undo();
+        Assert.Equal(1.4, eq.BorderThickness);
+        Assert.Equal(4.0, eq.CornerRadius);
+
+        var before = EquationFormatSnapshot.Capture(eq);
+        eq.FontFamily = "Arial";
+        eq.FontSize = 32.0;
+        eq.ColorArgb = 0xFFDC2626u;
+        eq.HighlightArgb = 0xAAFEF08Au;
+        eq.Bold = true;
+        eq.Italic = true;
+        eq.Underline = true;
+        eq.Strikethrough = true;
+        eq.Alignment = TextAlignmentKind.Left;
+        eq.Width = 220.0;
+        eq.Height = 64.0;
+        var after = EquationFormatSnapshot.Capture(eq);
+
+        history.RecordAlreadyExecuted(new RestyleEquationFormatAction([before], [after]));
+        history.Undo();
+        Assert.Equal("Cambria Math", eq.FontFamily);
+        Assert.Equal(22.0, eq.FontSize);
+        Assert.False(eq.Bold);
+        Assert.False(eq.Underline);
+        Assert.Equal(0u, eq.HighlightArgb);
+        Assert.Equal(TextAlignmentKind.Center, eq.Alignment);
+
+        history.Redo();
+        Assert.Equal("Arial", eq.FontFamily);
+        Assert.Equal(32.0, eq.FontSize);
+        Assert.Equal(0xFFDC2626u, eq.ColorArgb);
+        Assert.Equal(0xAAFEF08Au, eq.HighlightArgb);
+        Assert.True(eq.Bold);
+        Assert.True(eq.Italic);
+        Assert.True(eq.Underline);
+        Assert.True(eq.Strikethrough);
+        Assert.Equal(TextAlignmentKind.Left, eq.Alignment);
+    }
 }

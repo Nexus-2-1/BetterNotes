@@ -505,14 +505,17 @@ public sealed class RecolorSelectionAction : IUndoableAction
 {
     private readonly IReadOnlyList<(InkStroke Stroke, uint OldColor, uint NewColor)> _strokeColors;
     private readonly IReadOnlyList<(TextNote Note, uint OldColor, uint NewColor)> _noteColors;
+    private readonly IReadOnlyList<(EquationNote Equation, uint OldColor, uint NewColor)> _equationColors;
     private readonly List<(RichTextRun Run, uint OldColor, uint NewColor)> _runColors = [];
 
     public RecolorSelectionAction(
         IReadOnlyList<(InkStroke Stroke, uint OldColor, uint NewColor)> strokeColors,
-        IReadOnlyList<(TextNote Note, uint OldColor, uint NewColor)> noteColors)
+        IReadOnlyList<(TextNote Note, uint OldColor, uint NewColor)> noteColors,
+        IReadOnlyList<(EquationNote Equation, uint OldColor, uint NewColor)>? equationColors = null)
     {
         _strokeColors = strokeColors;
         _noteColors = noteColors;
+        _equationColors = equationColors ?? [];
         foreach (var (note, _, next) in noteColors)
         {
             foreach (var p in note.Paragraphs)
@@ -532,6 +535,7 @@ public sealed class RecolorSelectionAction : IUndoableAction
         foreach (var (s, _, next) in _strokeColors) s.ColorArgb = next;
         foreach (var (n, _, next) in _noteColors) n.ColorArgb = next;
         foreach (var (r, _, next) in _runColors) r.ColorArgb = next;
+        foreach (var (e, _, next) in _equationColors) e.ColorArgb = next;
     }
 
     public void Undo()
@@ -539,6 +543,7 @@ public sealed class RecolorSelectionAction : IUndoableAction
         foreach (var (s, prev, _) in _strokeColors) s.ColorArgb = prev;
         foreach (var (n, prev, _) in _noteColors) n.ColorArgb = prev;
         foreach (var (r, prev, _) in _runColors) r.ColorArgb = prev;
+        foreach (var (e, prev, _) in _equationColors) e.ColorArgb = prev;
     }
 }
 
@@ -672,9 +677,12 @@ public sealed class ReplaceBeautifiedStrokesAction(
 }
 
 public sealed class RecolorTextNoteBoxAction(
-    IReadOnlyList<(TextNote Note, uint OldBgArgb, uint NewBgArgb, uint OldBorderArgb, uint NewBorderArgb)> changes) : IUndoableAction
+    IReadOnlyList<(TextNote Note, uint OldBgArgb, uint NewBgArgb, uint OldBorderArgb, uint NewBorderArgb)> changes,
+    IReadOnlyList<(EquationNote Equation, uint OldBgArgb, uint NewBgArgb, uint OldBorderArgb, uint NewBorderArgb)>? equationChanges = null) : IUndoableAction
 {
-    public string Description => "Change text box style";
+    private readonly IReadOnlyList<(EquationNote Equation, uint OldBgArgb, uint NewBgArgb, uint OldBorderArgb, uint NewBorderArgb)> _equationChanges = equationChanges ?? [];
+
+    public string Description => "Change box style";
 
     public void Execute()
     {
@@ -682,6 +690,11 @@ public sealed class RecolorTextNoteBoxAction(
         {
             n.BackgroundColorArgb = nextBg;
             n.BorderColorArgb = nextBorder;
+        }
+        foreach (var (e, _, nextBg, _, nextBorder) in _equationChanges)
+        {
+            e.BackgroundColorArgb = nextBg;
+            e.BorderColorArgb = nextBorder;
         }
     }
 
@@ -692,13 +705,21 @@ public sealed class RecolorTextNoteBoxAction(
             n.BackgroundColorArgb = prevBg;
             n.BorderColorArgb = prevBorder;
         }
+        foreach (var (e, prevBg, _, prevBorder, _) in _equationChanges)
+        {
+            e.BackgroundColorArgb = prevBg;
+            e.BorderColorArgb = prevBorder;
+        }
     }
 }
 
 public sealed class RestyleTextNoteBoxChromeAction(
-    IReadOnlyList<(TextNote Note, double OldThickness, double NewThickness, double OldRadius, double NewRadius)> changes) : IUndoableAction
+    IReadOnlyList<(TextNote Note, double OldThickness, double NewThickness, double OldRadius, double NewRadius)> changes,
+    IReadOnlyList<(EquationNote Equation, double OldThickness, double NewThickness, double OldRadius, double NewRadius)>? equationChanges = null) : IUndoableAction
 {
-    public string Description => "Change text box border style";
+    private readonly IReadOnlyList<(EquationNote Equation, double OldThickness, double NewThickness, double OldRadius, double NewRadius)> _equationChanges = equationChanges ?? [];
+
+    public string Description => "Change box border style";
 
     public void Execute()
     {
@@ -706,6 +727,11 @@ public sealed class RestyleTextNoteBoxChromeAction(
         {
             n.BorderThickness = nextT;
             n.CornerRadius = nextR;
+        }
+        foreach (var (e, _, nextT, _, nextR) in _equationChanges)
+        {
+            e.BorderThickness = nextT;
+            e.CornerRadius = nextR;
         }
     }
 
@@ -716,6 +742,72 @@ public sealed class RestyleTextNoteBoxChromeAction(
             n.BorderThickness = prevT;
             n.CornerRadius = prevR;
         }
+        foreach (var (e, prevT, _, prevR, _) in _equationChanges)
+        {
+            e.BorderThickness = prevT;
+            e.CornerRadius = prevR;
+        }
+    }
+}
+
+public sealed record EquationFormatSnapshot(
+    EquationNote Equation,
+    string FontFamily,
+    double FontSize,
+    uint ColorArgb,
+    uint HighlightArgb,
+    bool Bold,
+    bool Italic,
+    bool Underline,
+    bool Strikethrough,
+    TextAlignmentKind Alignment,
+    double Width,
+    double Height)
+{
+    public static EquationFormatSnapshot Capture(EquationNote eq) => new(
+        eq,
+        eq.FontFamily,
+        eq.FontSize,
+        eq.ColorArgb,
+        eq.HighlightArgb,
+        eq.Bold,
+        eq.Italic,
+        eq.Underline,
+        eq.Strikethrough,
+        eq.Alignment,
+        eq.Width,
+        eq.Height);
+
+    public void Apply()
+    {
+        Equation.FontFamily = FontFamily;
+        Equation.FontSize = FontSize;
+        Equation.ColorArgb = ColorArgb;
+        Equation.HighlightArgb = HighlightArgb;
+        Equation.Bold = Bold;
+        Equation.Italic = Italic;
+        Equation.Underline = Underline;
+        Equation.Strikethrough = Strikethrough;
+        Equation.Alignment = Alignment;
+        Equation.Width = Width;
+        Equation.Height = Height;
+    }
+}
+
+public sealed class RestyleEquationFormatAction(
+    IReadOnlyList<EquationFormatSnapshot> before,
+    IReadOnlyList<EquationFormatSnapshot> after) : IUndoableAction
+{
+    public string Description => "Format equation";
+
+    public void Execute()
+    {
+        foreach (var snap in after) snap.Apply();
+    }
+
+    public void Undo()
+    {
+        foreach (var snap in before) snap.Apply();
     }
 }
 
@@ -724,6 +816,40 @@ public sealed class AddImageAction(PageDocument document, ImagePlacement image) 
     public string Description => "Insert image";
     public void Execute() { if (!document.Images.Contains(image)) document.Images.Add(image); }
     public void Undo() => document.Images.Remove(image);
+}
+
+public sealed class CropImageAction(
+    ImagePlacement image,
+    double oldX, double oldY, double oldW, double oldH,
+    double oldL, double oldT, double oldR, double oldB,
+    double newX, double newY, double newW, double newH,
+    double newL, double newT, double newR, double newB) : IUndoableAction
+{
+    public string Description => "Crop image";
+
+    public void Execute()
+    {
+        image.X = newX;
+        image.Y = newY;
+        image.Width = newW;
+        image.Height = newH;
+        image.CropLeft = newL;
+        image.CropTop = newT;
+        image.CropRight = newR;
+        image.CropBottom = newB;
+    }
+
+    public void Undo()
+    {
+        image.X = oldX;
+        image.Y = oldY;
+        image.Width = oldW;
+        image.Height = oldH;
+        image.CropLeft = oldL;
+        image.CropTop = oldT;
+        image.CropRight = oldR;
+        image.CropBottom = oldB;
+    }
 }
 
 public sealed class AddEquationAction(PageDocument document, EquationNote equation) : IUndoableAction

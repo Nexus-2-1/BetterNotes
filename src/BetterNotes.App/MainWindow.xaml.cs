@@ -272,6 +272,7 @@ public partial class MainWindow : Window
         _canvas.EraseAllLayers = _appSettings.EraseAllLayers;
         _canvas.SaveSelectedStrokesAsStampRequested += OnSaveSelectedStrokesAsStampRequested;
         _canvas.CopyImageOcrTextRequested += img => _ = OnCopyImageOcrTextRequestedAsync(img);
+        _canvas.CropImageRequested += OpenCropImageDialog;
         _canvas.RequestBeautifyHandwriting += targets => _ = OpenBeautifyHandwritingAsync(targets);
         _canvas.FreehandPenStrokeCompleted += OnFreehandPenStrokeCompleted;
         _canvas.ExternalOverlayHitTest = IsCanvasPointOverSiblingOverlay;
@@ -420,6 +421,8 @@ public partial class MainWindow : Window
         ApplyLocalization();
 
         App.ExternalNotesFileReceived += OnExternalNotesFileReceived;
+        App.ActivateWindowRequested += BringExistingWindowToFront;
+        App.ExternalSyncRequested += OnExternalMcpSyncRequested;
         ContentRendered += (_, _) =>
         {
             App.CloseStartupSplash();
@@ -445,13 +448,57 @@ public partial class MainWindow : Window
         await LoadInitialDataAsync(reportProgress);
     }
 
-    private void OnExternalNotesFileReceived(string filePath)
+    private void BringExistingWindowToFront()
     {
+        if (!IsVisible)
+        {
+            Show();
+        }
         if (WindowState == WindowState.Minimized)
         {
             WindowState = WindowState.Normal;
         }
+        bool wasTopmost = Topmost;
+        Topmost = true;
         Activate();
+        Topmost = wasTopmost;
+        Focus();
+    }
+
+    private void OnExternalMcpSyncRequested(string pageId)
+    {
+        if (_hasFlushedOnShutdown) return;
+        try
+        {
+            if (string.IsNullOrWhiteSpace(pageId))
+            {
+                ReloadHierarchyAndSelect(_currentNotebook?.Id, _currentSection?.Id, _currentPage?.Id);
+                TxtSaveStatus.Text = "Updated via MCP";
+                return;
+            }
+
+            if (_currentPage != null &&
+                string.Equals(_currentPage.Id, pageId, StringComparison.OrdinalIgnoreCase) &&
+                !_canvas.IsActivelyInteracting)
+            {
+                double panX = _canvas.Camera.PanX;
+                double panY = _canvas.Camera.PanY;
+                double zoom = _canvas.Camera.Zoom;
+                var updatedDoc = _repository.LoadPageDocument(_currentPage.Id);
+                updatedDoc.CameraPanX = panX;
+                updatedDoc.CameraPanY = panY;
+                updatedDoc.CameraZoom = zoom;
+                _canvas.LoadDocument(updatedDoc);
+                _widgetsLayer.BindDocument(updatedDoc, _canvas.Camera);
+                TxtSaveStatus.Text = "Updated via MCP";
+            }
+        }
+        catch { }
+    }
+
+    private void OnExternalNotesFileReceived(string filePath)
+    {
+        BringExistingWindowToFront();
         HandleExternalNotesFile(filePath, forceImportDialog: false);
     }
 
@@ -1461,12 +1508,12 @@ public partial class MainWindow : Window
 
     private void OnCanvasSelectionChanged()
     {
-        SyncTextRibbonTabVisibility(switchToTextTab: _canvas.HasSelectedTextNotes);
+        SyncTextRibbonTabVisibility(switchToTextTab: _canvas.HasSelectedTextOrEquation);
     }
 
     private void SyncTextRibbonTabVisibility(bool switchToTextTab)
     {
-        bool shouldShow = _canvas.IsEditingText || _canvas.HasSelectedTextNotes;
+        bool shouldShow = _canvas.IsEditingText || _canvas.HasSelectedTextOrEquation;
         if (shouldShow)
         {
             if (TabText.Visibility != Visibility.Visible && _activeRibbonTab != "Text")
@@ -6787,6 +6834,8 @@ public partial class MainWindow : Window
         // Hide the window immediately so closing feels instant while any dirty flush/cleanup finishes cleanly
         try { Hide(); } catch { }
         App.ExternalNotesFileReceived -= OnExternalNotesFileReceived;
+        App.ActivateWindowRequested -= BringExistingWindowToFront;
+        App.ExternalSyncRequested -= OnExternalMcpSyncRequested;
         _autoSaveTimer?.Stop();
         _searchDebounceTimer?.Stop();
         _searchResultsRefreshTimer?.Stop();
@@ -7023,7 +7072,17 @@ public partial class MainWindow : Window
 
     private void OpenEditEquationDialog(EquationNote eq)
     {
-        var dlg = new EquationEditorDialog(this, eq.Latex, eq.FontSize, eq.ColorArgb);
+        var dlg = new EquationEditorDialog(
+            this,
+            eq.Latex,
+            eq.FontSize,
+            eq.ColorArgb,
+            eq.FontFamily,
+            eq.Bold,
+            eq.Italic,
+            eq.Underline,
+            eq.Strikethrough,
+            eq.HighlightArgb);
         if (dlg.ShowDialog() == true && !string.IsNullOrWhiteSpace(dlg.ResultLatex))
         {
             _canvas.UpdateEquation(eq, dlg.ResultLatex, dlg.ResultFontSize, dlg.ResultColorArgb);
@@ -7521,12 +7580,58 @@ public partial class MainWindow : Window
         }
     }
 
+    private void OpenCropImageDialog(ImagePlacement img)
+    {
+        if (string.IsNullOrWhiteSpace(img.EmbeddedAssetId)) return;
+        var bytes = CanvasRenderer.EmbeddedImageBytesResolver?.Invoke(img.EmbeddedAssetId);
+        if (bytes == null || bytes.Length == 0)
+        {
+            ShowTransientStatus("Image data unavailable for cropping");
+            return;
+        }
+
+        var dlg = new BetterNotes.App.Dialogs.ImageCropDialog(
+            this,
+            bytes,
+            img.CropLeft,
+            img.CropTop,
+            img.CropRight,
+            img.CropBottom);
+        if (dlg.ShowDialog() == true)
+        {
+            _canvas.ApplyImageCrop(img, dlg.ResultCropLeft, dlg.ResultCropTop, dlg.ResultCropRight, dlg.ResultCropBottom);
+        }
+    }
+
     private async Task OnCopyImageOcrTextRequestedAsync(ImagePlacement img)
     {
         if (string.IsNullOrWhiteSpace(img.EmbeddedAssetId)) return;
         ShowTransientStatus("Recognizing text in image...");
         var bytes = CanvasRenderer.EmbeddedImageBytesResolver?.Invoke(img.EmbeddedAssetId);
-        var result = await ImageOcrService.Shared.RecognizeAsync(img.EmbeddedAssetId, bytes);
+        string ocrKey = img.EmbeddedAssetId;
+        if (bytes != null && bytes.Length > 0 && img.HasCrop)
+        {
+            try
+            {
+                using var skImg = SkiaSharp.SKImage.FromEncodedData(bytes);
+                if (skImg != null)
+                {
+                    int x = Math.Clamp((int)Math.Round(img.CropLeft * skImg.Width), 0, Math.Max(0, skImg.Width - 1));
+                    int y = Math.Clamp((int)Math.Round(img.CropTop * skImg.Height), 0, Math.Max(0, skImg.Height - 1));
+                    int w = Math.Clamp((int)Math.Round((img.CropRight - img.CropLeft) * skImg.Width), 1, skImg.Width - x);
+                    int h = Math.Clamp((int)Math.Round((img.CropBottom - img.CropTop) * skImg.Height), 1, skImg.Height - y);
+                    using var sub = skImg.Subset(new SkiaSharp.SKRectI(x, y, x + w, y + h));
+                    using var encoded = sub?.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+                    if (encoded != null)
+                    {
+                        bytes = encoded.ToArray();
+                        ocrKey = $"{img.EmbeddedAssetId}:crop:{x},{y},{w},{h}";
+                    }
+                }
+            }
+            catch { }
+        }
+        var result = await ImageOcrService.Shared.RecognizeAsync(ocrKey, bytes);
         if (string.IsNullOrWhiteSpace(result.FullText))
         {
             ShowTransientStatus("No text detected in image");

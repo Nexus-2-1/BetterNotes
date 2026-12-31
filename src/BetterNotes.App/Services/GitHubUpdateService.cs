@@ -367,11 +367,12 @@ public static class GitHubUpdateService
 
     public static void LaunchInstallerUpgrade(string installerExePath)
     {
-        // Standard Inno Setup unattended in-place upgrade flags: closes app, upgrades cleanly, relaunches BetterNotes!
+        // Inno Setup unattended in-place upgrade: closes any lingering handles, suppresses OS reboot,
+        // and instructs BetterNotes.iss [Run] to relaunch BetterNotes automatically once installation completes.
         Process.Start(new ProcessStartInfo
         {
             FileName = installerExePath,
-            Arguments = "/SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS",
+            Arguments = "/SILENT /CLOSEAPPLICATIONS /NORESTART /LAUNCHAFTERUPDATE=1",
             UseShellExecute = true
         });
     }

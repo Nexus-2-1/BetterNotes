@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using BetterNotes.Core.Models;
 using SkiaSharp;
@@ -25,6 +26,28 @@ public static class MathFormulaRenderer
         SKTypeface.FromFamilyName("Cambria", SKFontStyle.Italic)
         ?? SKTypeface.FromFamilyName("Georgia", SKFontStyle.Italic)
         ?? RegularMathFont;
+
+    private static readonly SKTypeface BoldMathFont =
+        SKTypeface.FromFamilyName("Cambria", SKFontStyle.Bold)
+        ?? SKTypeface.FromFamilyName("Georgia", SKFontStyle.Bold)
+        ?? RegularMathFont;
+
+    private static readonly SKTypeface BoldItalicMathFont =
+        SKTypeface.FromFamilyName("Cambria", SKFontStyle.BoldItalic)
+        ?? SKTypeface.FromFamilyName("Georgia", SKFontStyle.BoldItalic)
+        ?? BoldMathFont;
+
+    private static readonly ConcurrentDictionary<(string Family, bool Bold, bool Italic), SKTypeface> CustomTypefaceCache = new();
+
+    private readonly record struct MathRenderStyle(string FontFamily, bool Bold, bool ForceItalic)
+    {
+        public static MathRenderStyle Default => new("Cambria Math", false, false);
+
+        public static MathRenderStyle FromEquation(EquationNote eq) => new(
+            string.IsNullOrWhiteSpace(eq.FontFamily) ? "Cambria Math" : eq.FontFamily.Trim(),
+            eq.Bold,
+            eq.Italic);
+    }
 
     private static readonly Dictionary<string, string> Symbols = new(StringComparer.Ordinal)
     {
@@ -77,11 +100,20 @@ public static class MathFormulaRenderer
         public float Height => Ascent + Descent;
     }
 
-    public static (double Width, double Height) MeasureEquation(string latex, double fontSize)
+    public static (double Width, double Height) MeasureEquation(EquationNote eq)
+        => MeasureEquation(eq.Latex, eq.FontSize, eq.FontFamily, eq.Bold, eq.Italic);
+
+    public static (double Width, double Height) MeasureEquation(
+        string latex,
+        double fontSize,
+        string? fontFamily = null,
+        bool bold = false,
+        bool forceItalic = false)
     {
-        float fs = (float)Math.Clamp(fontSize, 10.0, 96.0);
+        float fs = (float)Math.Clamp(fontSize, 8.0, 144.0);
+        var style = new MathRenderStyle(string.IsNullOrWhiteSpace(fontFamily) ? "Cambria Math" : fontFamily.Trim(), bold, forceItalic);
         var ast = Parse(string.IsNullOrWhiteSpace(latex) ? "x" : latex);
-        var box = MeasureNode(ast, fs);
+        var box = MeasureNode(ast, fs, style);
         double w = Math.Max(48.0, box.Width + (PadX * 2f));
         double h = Math.Max(30.0, box.Height + (PadY * 2f));
         return (w, h);
@@ -102,6 +134,7 @@ public static class MathFormulaRenderer
             canvas.RotateDegrees((float)eq.RotationDegrees, boxRect.MidX, boxRect.MidY);
         }
 
+        float radius = (float)Math.Clamp(eq.CornerRadius, 0.0, 40.0);
         if ((eq.BackgroundColorArgb >> 24) > 0)
         {
             using var bgPaint = new SKPaint
@@ -110,38 +143,58 @@ public static class MathFormulaRenderer
                 Style = SKPaintStyle.Fill,
                 IsAntialias = true
             };
-            canvas.DrawRoundRect(boxRect, 5f, 5f, bgPaint);
+            canvas.DrawRoundRect(boxRect, radius, radius, bgPaint);
         }
 
         if ((eq.BorderColorArgb >> 24) > 0)
         {
+            float borderThickness = (float)Math.Clamp(eq.BorderThickness > 0 ? eq.BorderThickness : 1.4, 0.5, 12.0);
             using var borderPaint = new SKPaint
             {
                 Color = new SKColor(eq.BorderColorArgb),
                 Style = SKPaintStyle.Stroke,
-                StrokeWidth = 1.25f,
+                StrokeWidth = borderThickness,
                 IsAntialias = true
             };
-            canvas.DrawRoundRect(boxRect, 5f, 5f, borderPaint);
+            canvas.DrawRoundRect(boxRect, radius, radius, borderPaint);
         }
 
         string latex = string.IsNullOrWhiteSpace(eq.Latex) ? "f(x)" : eq.Latex;
-        float fs = (float)Math.Clamp(eq.FontSize, 10.0, 96.0);
+        float fs = (float)Math.Clamp(eq.FontSize, 8.0, 144.0);
+        var style = MathRenderStyle.FromEquation(eq);
         var ast = Parse(latex);
-        var layout = MeasureNode(ast, fs);
+        var layout = MeasureNode(ast, fs, style);
 
-        float drawX = (float)eq.X + Math.Max(PadX, ((float)eq.Width - layout.Width) * 0.5f);
-        float baselineY = (float)eq.Y + Math.Max(PadY + layout.Ascent, ((float)eq.Height - layout.Height) * 0.5f + layout.Ascent);
+        float drawX = eq.Alignment switch
+        {
+            TextAlignmentKind.Left => (float)eq.X + PadX,
+            TextAlignmentKind.Right => MathF.Max((float)eq.X + PadX, (float)(eq.X + eq.Width) - PadX - layout.Width),
+            _ => (float)eq.X + MathF.Max(PadX, ((float)eq.Width - layout.Width) * 0.5f)
+        };
+        float baselineY = (float)eq.Y + MathF.Max(PadY + layout.Ascent, ((float)eq.Height - layout.Height) * 0.5f + layout.Ascent);
 
         uint col = eq.ColorArgb == 0 ? 0xFF1E293Bu : eq.ColorArgb;
-        DrawNode(canvas, ast, drawX, baselineY, fs, new SKColor(col));
+        DrawFormattedFormula(canvas, ast, layout, drawX, baselineY, fs, new SKColor(col), style, eq.HighlightArgb, eq.Underline, eq.Strikethrough);
         if (rotated) canvas.Restore();
     }
 
-    public static void RenderPreview(SKCanvas canvas, string latex, float width, float height, float fontSize, SKColor color)
+    public static void RenderPreview(
+        SKCanvas canvas,
+        string latex,
+        float width,
+        float height,
+        float fontSize,
+        SKColor color,
+        string? fontFamily = null,
+        bool bold = false,
+        bool forceItalic = false,
+        bool underline = false,
+        bool strikethrough = false,
+        uint highlightArgb = 0)
     {
+        var style = new MathRenderStyle(string.IsNullOrWhiteSpace(fontFamily) ? "Cambria Math" : fontFamily.Trim(), bold, forceItalic);
         var ast = Parse(string.IsNullOrWhiteSpace(latex) ? @"\text{Type an equation...}" : latex);
-        var layout = MeasureNode(ast, fontSize);
+        var layout = MeasureNode(ast, fontSize, style);
         float scale = 1f;
         if (layout.Width > width - 20f && layout.Width > 1f)
             scale = Math.Min(scale, (width - 20f) / layout.Width);
@@ -155,8 +208,63 @@ public static class MathFormulaRenderer
         canvas.Scale(scale, scale);
         float startX = -layout.Width * 0.5f;
         float baselineY = (layout.Ascent - layout.Descent) * 0.5f;
-        DrawNode(canvas, ast, startX, baselineY, fontSize, color);
+        DrawFormattedFormula(canvas, ast, layout, startX, baselineY, fontSize, color, style, highlightArgb, underline, strikethrough);
         canvas.Restore();
+    }
+
+    private static void DrawFormattedFormula(
+        SKCanvas canvas,
+        MathNode ast,
+        LayoutBox layout,
+        float drawX,
+        float baselineY,
+        float fs,
+        SKColor color,
+        MathRenderStyle style,
+        uint highlightArgb,
+        bool underline,
+        bool strikethrough)
+    {
+        if ((highlightArgb >> 24) > 0 && layout.Width > 0.5f)
+        {
+            using var hlPaint = new SKPaint
+            {
+                Color = new SKColor(highlightArgb),
+                Style = SKPaintStyle.Fill,
+                IsAntialias = true
+            };
+            var hlRect = new SKRect(
+                drawX - 2f,
+                baselineY - layout.Ascent - 1f,
+                drawX + layout.Width + 2f,
+                baselineY + layout.Descent + 1f);
+            canvas.DrawRoundRect(hlRect, 3f, 3f, hlPaint);
+        }
+
+        DrawNode(canvas, ast, drawX, baselineY, fs, color, style);
+
+        if ((underline || strikethrough) && layout.Width > 0.5f)
+        {
+            float decoStroke = MathF.Max(1.1f, fs * (style.Bold ? 0.08f : 0.06f));
+            using var decoPaint = new SKPaint
+            {
+                Color = color,
+                Style = SKPaintStyle.Stroke,
+                StrokeWidth = decoStroke,
+                StrokeCap = SKStrokeCap.Round,
+                IsAntialias = true
+            };
+            if (underline)
+            {
+                float ulY = baselineY + MathF.Max(2f, layout.Descent * 0.65f);
+                canvas.DrawLine(drawX, ulY, drawX + layout.Width, ulY, decoPaint);
+            }
+            if (strikethrough)
+            {
+                float stY = baselineY - (fs * 0.28f);
+                canvas.DrawLine(drawX, stY, drawX + layout.Width, stY, decoPaint);
+            }
+        }
     }
 
     // ==================== PARSER ====================
@@ -434,9 +542,47 @@ public static class MathFormulaRenderer
 
     // ==================== MEASURE & DRAW ====================
 
-    private static SKFont CreateFont(float size, bool italic) => new(italic ? ItalicMathFont : RegularMathFont, size);
+    private static SKTypeface ResolveTypeface(MathRenderStyle style, bool italic, string? text = null)
+    {
+        bool useItalic = style.ForceItalic || italic;
+        string family = string.IsNullOrWhiteSpace(style.FontFamily) ? "Cambria Math" : style.FontFamily;
+        bool isDefaultMath = string.Equals(family, "Cambria Math", StringComparison.OrdinalIgnoreCase);
 
-    private static LayoutBox MeasureNode(MathNode node, float fs)
+        SKTypeface candidate;
+        if (isDefaultMath)
+        {
+            candidate = (style.Bold, useItalic) switch
+            {
+                (true, true) => BoldItalicMathFont,
+                (true, false) => BoldMathFont,
+                (false, true) => ItalicMathFont,
+                _ => RegularMathFont
+            };
+        }
+        else
+        {
+            candidate = CustomTypefaceCache.GetOrAdd((family, style.Bold, useItalic), key =>
+            {
+                var weight = key.Bold ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal;
+                var slant = key.Italic ? SKFontStyleSlant.Italic : SKFontStyleSlant.Upright;
+                var fs = new SKFontStyle(weight, SKFontStyleWidth.Normal, slant);
+                return SKTypeface.FromFamilyName(key.Family, fs)
+                    ?? (key.Bold ? BoldMathFont : RegularMathFont);
+            });
+        }
+
+        // Fall back cleanly to RegularMathFont when a custom/styled typeface lacks a math symbol glyph (e.g. ∑, ∫, ℝ)
+        if (!string.IsNullOrEmpty(text) && !ReferenceEquals(candidate, RegularMathFont) && !candidate.ContainsGlyphs(text))
+        {
+            return RegularMathFont;
+        }
+        return candidate;
+    }
+
+    private static SKFont CreateFont(float size, bool italic, MathRenderStyle style, string? text = null)
+        => new(ResolveTypeface(style, italic, text), size);
+
+    private static LayoutBox MeasureNode(MathNode node, float fs, MathRenderStyle style)
     {
         switch (node)
         {
@@ -445,7 +591,7 @@ public static class MathFormulaRenderer
                 float w = 0f, asc = fs * 0.72f, desc = fs * 0.22f;
                 for (int i = 0; i < row.Children.Count; i++)
                 {
-                    var b = MeasureNode(row.Children[i], fs);
+                    var b = MeasureNode(row.Children[i], fs, style);
                     w += b.Width;
                     if (b.Ascent > asc) asc = b.Ascent;
                     if (b.Descent > desc) desc = b.Descent;
@@ -455,7 +601,7 @@ public static class MathFormulaRenderer
             case TextNodeMath t:
             {
                 float effFs = t.IsBigOp ? fs * 1.45f : fs;
-                using var font = CreateFont(effFs, t.Italic);
+                using var font = CreateFont(effFs, t.Italic, style, t.Text);
                 font.GetFontMetrics(out var m);
                 float w = font.MeasureText(t.Text);
                 return new LayoutBox(w, -m.Ascent, m.Descent);
@@ -463,8 +609,8 @@ public static class MathFormulaRenderer
             case FracNode f:
             {
                 float childFs = MathF.Max(8f, fs * 0.80f);
-                var numB = MeasureNode(f.Num, childFs);
-                var denB = MeasureNode(f.Den, childFs);
+                var numB = MeasureNode(f.Num, childFs, style);
+                var denB = MeasureNode(f.Den, childFs, style);
                 float w = MathF.Max(numB.Width, denB.Width) + (fs * 0.35f);
                 float axis = fs * 0.28f;
                 float gap = fs * 0.14f;
@@ -474,21 +620,21 @@ public static class MathFormulaRenderer
             }
             case SqrtNode sq:
             {
-                var bodyB = MeasureNode(sq.Body, fs);
+                var bodyB = MeasureNode(sq.Body, fs, style);
                 float radicalW = fs * 0.65f;
                 float idxW = 0f;
                 if (sq.Index != null)
                 {
-                    idxW = MeasureNode(sq.Index, MathF.Max(7f, fs * 0.58f)).Width * 0.7f;
+                    idxW = MeasureNode(sq.Index, MathF.Max(7f, fs * 0.58f), style).Width * 0.7f;
                 }
                 return new LayoutBox(idxW + radicalW + bodyB.Width + (fs * 0.15f), bodyB.Ascent + (fs * 0.22f), bodyB.Descent + 1.5f);
             }
             case ScriptNode sc:
             {
-                var baseB = MeasureNode(sc.Base, fs);
+                var baseB = MeasureNode(sc.Base, fs, style);
                 float sFs = MathF.Max(7.5f, fs * 0.66f);
-                var subB = sc.Sub != null ? MeasureNode(sc.Sub, sFs) : default;
-                var supB = sc.Sup != null ? MeasureNode(sc.Sup, sFs) : default;
+                var subB = sc.Sub != null ? MeasureNode(sc.Sub, sFs, style) : default;
+                var supB = sc.Sup != null ? MeasureNode(sc.Sup, sFs, style) : default;
 
                 if (sc.Base is TextNodeMath { IsBigOp: true })
                 {
@@ -505,7 +651,7 @@ public static class MathFormulaRenderer
             }
             case AccentNode acc:
             {
-                var bodyB = MeasureNode(acc.Body, fs);
+                var bodyB = MeasureNode(acc.Body, fs, style);
                 return new LayoutBox(bodyB.Width + 2f, bodyB.Ascent + (fs * 0.28f), bodyB.Descent);
             }
             case MatrixNode mat:
@@ -522,7 +668,7 @@ public static class MathFormulaRenderer
                     float rowH = fs;
                     for (int c = 0; c < mat.Rows[r].Count; c++)
                     {
-                        var cb = MeasureNode(mat.Rows[r][c], fs * 0.9f);
+                        var cb = MeasureNode(mat.Rows[r][c], fs * 0.9f, style);
                         if (cb.Width > colW[c]) colW[c] = cb.Width;
                         if (cb.Height > rowH) rowH = cb.Height;
                     }
@@ -541,8 +687,9 @@ public static class MathFormulaRenderer
         }
     }
 
-    private static void DrawNode(SKCanvas canvas, MathNode node, float x, float baselineY, float fs, SKColor color)
+    private static void DrawNode(SKCanvas canvas, MathNode node, float x, float baselineY, float fs, SKColor color, MathRenderStyle style)
     {
+        float boldStrokeMul = style.Bold ? 1.35f : 1.0f;
         switch (node)
         {
             case RowNode row:
@@ -551,8 +698,8 @@ public static class MathFormulaRenderer
                 for (int i = 0; i < row.Children.Count; i++)
                 {
                     var child = row.Children[i];
-                    var b = MeasureNode(child, fs);
-                    DrawNode(canvas, child, cx, baselineY, fs, color);
+                    var b = MeasureNode(child, fs, style);
+                    DrawNode(canvas, child, cx, baselineY, fs, color, style);
                     cx += b.Width;
                 }
                 break;
@@ -560,7 +707,7 @@ public static class MathFormulaRenderer
             case TextNodeMath t:
             {
                 float effFs = t.IsBigOp ? fs * 1.45f : fs;
-                using var font = CreateFont(effFs, t.Italic);
+                using var font = CreateFont(effFs, t.Italic, style, t.Text);
                 using var paint = new SKPaint { Color = color, IsAntialias = true };
                 float shiftY = t.IsBigOp ? fs * 0.12f : 0f;
                 canvas.DrawText(t.Text, x, baselineY + shiftY, SKTextAlign.Left, font, paint);
@@ -569,20 +716,20 @@ public static class MathFormulaRenderer
             case FracNode f:
             {
                 float childFs = MathF.Max(8f, fs * 0.80f);
-                var box = MeasureNode(f, fs);
-                var numB = MeasureNode(f.Num, childFs);
-                var denB = MeasureNode(f.Den, childFs);
+                var box = MeasureNode(f, fs, style);
+                var numB = MeasureNode(f.Num, childFs, style);
+                var denB = MeasureNode(f.Den, childFs, style);
                 float barY = baselineY - (fs * 0.28f);
                 float gap = fs * 0.14f;
 
-                DrawNode(canvas, f.Num, x + (box.Width - numB.Width) * 0.5f, barY - gap - numB.Descent, childFs, color);
-                DrawNode(canvas, f.Den, x + (box.Width - denB.Width) * 0.5f, barY + gap + denB.Ascent, childFs, color);
+                DrawNode(canvas, f.Num, x + (box.Width - numB.Width) * 0.5f, barY - gap - numB.Descent, childFs, color, style);
+                DrawNode(canvas, f.Den, x + (box.Width - denB.Width) * 0.5f, barY + gap + denB.Ascent, childFs, color, style);
 
                 using var linePaint = new SKPaint
                 {
                     Color = color,
                     Style = SKPaintStyle.Stroke,
-                    StrokeWidth = MathF.Max(1.1f, fs * 0.06f),
+                    StrokeWidth = MathF.Max(1.1f, fs * 0.06f) * boldStrokeMul,
                     IsAntialias = true
                 };
                 canvas.DrawLine(x + 2f, barY, x + box.Width - 2f, barY, linePaint);
@@ -590,14 +737,14 @@ public static class MathFormulaRenderer
             }
             case SqrtNode sq:
             {
-                var bodyB = MeasureNode(sq.Body, fs);
+                var bodyB = MeasureNode(sq.Body, fs, style);
                 float idxW = 0f;
                 if (sq.Index != null)
                 {
                     float idxFs = MathF.Max(7f, fs * 0.58f);
-                    var idxB = MeasureNode(sq.Index, idxFs);
+                    var idxB = MeasureNode(sq.Index, idxFs, style);
                     idxW = idxB.Width * 0.7f;
-                    DrawNode(canvas, sq.Index, x, baselineY - (bodyB.Ascent * 0.55f), idxFs, color);
+                    DrawNode(canvas, sq.Index, x, baselineY - (bodyB.Ascent * 0.55f), idxFs, color, style);
                 }
 
                 float radX = x + idxW;
@@ -616,57 +763,57 @@ public static class MathFormulaRenderer
                 {
                     Color = color,
                     Style = SKPaintStyle.Stroke,
-                    StrokeWidth = MathF.Max(1.1f, fs * 0.06f),
+                    StrokeWidth = MathF.Max(1.1f, fs * 0.06f) * boldStrokeMul,
                     StrokeJoin = SKStrokeJoin.Miter,
                     IsAntialias = true
                 };
                 canvas.DrawPath(path, strokePaint);
-                DrawNode(canvas, sq.Body, radX + radicalW + 1f, baselineY, fs, color);
+                DrawNode(canvas, sq.Body, radX + radicalW + 1f, baselineY, fs, color, style);
                 break;
             }
             case ScriptNode sc:
             {
-                var baseB = MeasureNode(sc.Base, fs);
+                var baseB = MeasureNode(sc.Base, fs, style);
                 float sFs = MathF.Max(7.5f, fs * 0.66f);
 
                 if (sc.Base is TextNodeMath { IsBigOp: true })
                 {
-                    var totalB = MeasureNode(sc, fs);
-                    DrawNode(canvas, sc.Base, x + (totalB.Width - baseB.Width) * 0.5f, baselineY, fs, color);
+                    var totalB = MeasureNode(sc, fs, style);
+                    DrawNode(canvas, sc.Base, x + (totalB.Width - baseB.Width) * 0.5f, baselineY, fs, color, style);
                     if (sc.Sup != null)
                     {
-                        var supB = MeasureNode(sc.Sup, sFs);
-                        DrawNode(canvas, sc.Sup, x + (totalB.Width - supB.Width) * 0.5f, baselineY - baseB.Ascent - supB.Descent - 1f, sFs, color);
+                        var supB = MeasureNode(sc.Sup, sFs, style);
+                        DrawNode(canvas, sc.Sup, x + (totalB.Width - supB.Width) * 0.5f, baselineY - baseB.Ascent - supB.Descent - 1f, sFs, color, style);
                     }
                     if (sc.Sub != null)
                     {
-                        var subB = MeasureNode(sc.Sub, sFs);
-                        DrawNode(canvas, sc.Sub, x + (totalB.Width - subB.Width) * 0.5f, baselineY + baseB.Descent + subB.Ascent + 1f, sFs, color);
+                        var subB = MeasureNode(sc.Sub, sFs, style);
+                        DrawNode(canvas, sc.Sub, x + (totalB.Width - subB.Width) * 0.5f, baselineY + baseB.Descent + subB.Ascent + 1f, sFs, color, style);
                     }
                     break;
                 }
 
-                DrawNode(canvas, sc.Base, x, baselineY, fs, color);
+                DrawNode(canvas, sc.Base, x, baselineY, fs, color, style);
                 if (sc.Sup != null)
                 {
-                    DrawNode(canvas, sc.Sup, x + baseB.Width + 1f, baselineY - (fs * 0.42f), sFs, color);
+                    DrawNode(canvas, sc.Sup, x + baseB.Width + 1f, baselineY - (fs * 0.42f), sFs, color, style);
                 }
                 if (sc.Sub != null)
                 {
-                    DrawNode(canvas, sc.Sub, x + baseB.Width + 1f, baselineY + (fs * 0.25f), sFs, color);
+                    DrawNode(canvas, sc.Sub, x + baseB.Width + 1f, baselineY + (fs * 0.25f), sFs, color, style);
                 }
                 break;
             }
             case AccentNode acc:
             {
-                var bodyB = MeasureNode(acc.Body, fs);
-                DrawNode(canvas, acc.Body, x + 1f, baselineY, fs, color);
+                var bodyB = MeasureNode(acc.Body, fs, style);
+                DrawNode(canvas, acc.Body, x + 1f, baselineY, fs, color, style);
                 float accentY = baselineY - bodyB.Ascent - (fs * 0.14f);
                 using var p = new SKPaint
                 {
                     Color = color,
                     Style = SKPaintStyle.Stroke,
-                    StrokeWidth = MathF.Max(1.0f, fs * 0.055f),
+                    StrokeWidth = MathF.Max(1.0f, fs * 0.055f) * boldStrokeMul,
                     StrokeCap = SKStrokeCap.Round,
                     IsAntialias = true
                 };
@@ -706,7 +853,7 @@ public static class MathFormulaRenderer
                     rowDesc[r] = cellFs * 0.25f;
                     for (int c = 0; c < mat.Rows[r].Count; c++)
                     {
-                        var cb = MeasureNode(mat.Rows[r][c], cellFs);
+                        var cb = MeasureNode(mat.Rows[r][c], cellFs, style);
                         if (cb.Width > colW[c]) colW[c] = cb.Width;
                         if (cb.Ascent > rowAsc[r]) rowAsc[r] = cb.Ascent;
                         if (cb.Descent > rowDesc[r]) rowDesc[r] = cb.Descent;
@@ -719,8 +866,8 @@ public static class MathFormulaRenderer
                 float leftPad = !string.IsNullOrEmpty(mat.LeftDelim) ? fs * 0.45f : 0f;
                 float innerW = colW.Sum() + Math.Max(0, colCount - 1) * colGap;
 
-                DrawMatrixDelimiter(canvas, mat.LeftDelim, x + 2f, topY, botY, fs, color, isLeft: true);
-                DrawMatrixDelimiter(canvas, mat.RightDelim, x + leftPad + innerW + (fs * 0.22f), topY, botY, fs, color, isLeft: false);
+                DrawMatrixDelimiter(canvas, mat.LeftDelim, x + 2f, topY, botY, fs, color, boldStrokeMul, isLeft: true);
+                DrawMatrixDelimiter(canvas, mat.RightDelim, x + leftPad + innerW + (fs * 0.22f), topY, botY, fs, color, boldStrokeMul, isLeft: false);
 
                 float cy = topY;
                 for (int r = 0; r < rowCount; r++)
@@ -729,8 +876,8 @@ public static class MathFormulaRenderer
                     float cx = x + leftPad + (fs * 0.12f);
                     for (int c = 0; c < mat.Rows[r].Count; c++)
                     {
-                        var cb = MeasureNode(mat.Rows[r][c], cellFs);
-                        DrawNode(canvas, mat.Rows[r][c], cx + (colW[c] - cb.Width) * 0.5f, rowBaseline, cellFs, color);
+                        var cb = MeasureNode(mat.Rows[r][c], cellFs, style);
+                        DrawNode(canvas, mat.Rows[r][c], cx + (colW[c] - cb.Width) * 0.5f, rowBaseline, cellFs, color, style);
                         cx += colW[c] + colGap;
                     }
                     cy += rowAsc[r] + rowDesc[r] + rowGap;
@@ -740,14 +887,14 @@ public static class MathFormulaRenderer
         }
     }
 
-    private static void DrawMatrixDelimiter(SKCanvas canvas, string delim, float x, float topY, float botY, float fs, SKColor color, bool isLeft)
+    private static void DrawMatrixDelimiter(SKCanvas canvas, string delim, float x, float topY, float botY, float fs, SKColor color, float boldStrokeMul, bool isLeft)
     {
         if (string.IsNullOrEmpty(delim)) return;
         using var paint = new SKPaint
         {
             Color = color,
             Style = SKPaintStyle.Stroke,
-            StrokeWidth = MathF.Max(1.2f, fs * 0.065f),
+            StrokeWidth = MathF.Max(1.2f, fs * 0.065f) * boldStrokeMul,
             StrokeCap = SKStrokeCap.Round,
             IsAntialias = true
         };

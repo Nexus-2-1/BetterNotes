@@ -252,7 +252,10 @@ public sealed class SettingsPageView : UserControl
         // 6. Pen Gestures & Scrolling Card
         _contentStack.Children.Add(BuildPenGesturesCard());
 
-        // 7. About & GitHub Updates Card
+        // 7. MCP Server (AI Assistant Integration) Card
+        _contentStack.Children.Add(BuildMcpServerCard());
+
+        // 8. About & GitHub Updates Card
         _contentStack.Children.Add(BuildAboutAndUpdatesCard());
 
         AppLocalization.TranslateVisualTree(this);
@@ -1316,6 +1319,82 @@ public sealed class SettingsPageView : UserControl
 
         axisRow.Children.Add(axisInfo);
         body.Children.Add(axisRow);
+        return card;
+    }
+
+    private Border BuildMcpServerCard()
+    {
+        var (card, body) = CreateSectionCard(
+            "MCP Server (AI Integration)",
+            "Connect AI assistants (Antigravity, Claude Desktop, Cursor, etc.) directly to your notebooks over standard MCP stdio.");
+
+        string exePath = Environment.ProcessPath ?? "BetterNotes.exe";
+        string escapedPath = exePath.Replace("\\", "\\\\");
+        string configJson = $$"""
+        {
+          "mcpServers": {
+            "betternotes": {
+              "command": "{{escapedPath}}",
+              "args": ["--mcp"]
+            }
+          }
+        }
+        """;
+
+        var cmdBox = new TextBox
+        {
+            Text = configJson,
+            IsReadOnly = true,
+            FontFamily = new FontFamily("Consolas"),
+            FontSize = 11.5,
+            Padding = new Thickness(10, 8, 10, 8),
+            Margin = new Thickness(0, 2, 0, 10),
+            BorderThickness = new Thickness(1),
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.NoWrap,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+        cmdBox.SetResourceReference(Control.BackgroundProperty, "BgPagesPane");
+        cmdBox.SetResourceReference(Control.ForegroundProperty, "TextPrimaryDark");
+        cmdBox.SetResourceReference(Control.BorderBrushProperty, "BorderDark");
+        body.Children.Add(cmdBox);
+
+        var footerRow = new DockPanel();
+        var btnCopy = new Button
+        {
+            Content = "Copy MCP Config",
+            Height = 30,
+            Padding = new Thickness(14, 0, 14, 0),
+            FontSize = 12,
+            Style = (Style)Application.Current.FindResource("OneNotePurpleOutlineButtonStyle")
+        };
+        btnCopy.Click += (_, _) =>
+        {
+            try
+            {
+                Clipboard.SetText(configJson);
+                btnCopy.Content = "Copied!";
+                var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1.8) };
+                timer.Tick += (_, _) => { timer.Stop(); btnCopy.Content = "Copy MCP Config"; };
+                timer.Start();
+            }
+            catch { }
+        };
+        DockPanel.SetDock(btnCopy, Dock.Right);
+        footerRow.Children.Add(btnCopy);
+
+        var toolsDesc = new TextBlock
+        {
+            Text = "On-demand stdio mode (nothing runs in the background). Exposes 16 tools: browse/search/read notes, PDF text & handwriting OCR, add notes/equations/todos/PDFs, and export (PDF, SVG, .notes, .one/.onepkg).",
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 12, 0)
+        };
+        toolsDesc.SetResourceReference(TextBlock.ForegroundProperty, "TextMutedDark");
+        footerRow.Children.Add(toolsDesc);
+
+        body.Children.Add(footerRow);
         return card;
     }
 

@@ -92,7 +92,7 @@ public sealed class NotebookRepository
         {
             DataSource = databasePath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared
+            Pooling = false
         }.ToString();
 
         InitializeSchema();
@@ -101,12 +101,23 @@ public sealed class NotebookRepository
 
     private SqliteConnection OpenConnection()
     {
-        var conn = new SqliteConnection(_connectionString);
-        conn.Open();
-        using var pragma = conn.CreateCommand();
-        pragma.CommandText = "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;";
-        pragma.ExecuteNonQuery();
-        return conn;
+        return NotebookFileStore.ExecuteWithRetry(() =>
+        {
+            var conn = new SqliteConnection(_connectionString);
+            try
+            {
+                conn.Open();
+                using var pragma = conn.CreateCommand();
+                pragma.CommandText = "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;";
+                pragma.ExecuteNonQuery();
+                return conn;
+            }
+            catch
+            {
+                conn.Dispose();
+                throw;
+            }
+        });
     }
 
     private void InitializeSchema()
